@@ -272,17 +272,25 @@ class ChatCompletionRequest:
 
     def model_dump(self, exclude_none: bool = True, mode: str = "python") -> dict:
         import dataclasses
+
+        def _dump(v):
+            if dataclasses.is_dataclass(v) and not isinstance(v, type):
+                return dataclasses.asdict(v)
+            if hasattr(v, "model_dump"):
+                return v.model_dump()
+            return v
+
         d = {}
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
             if exclude_none and v is None:
                 continue
             if isinstance(v, list):
-                d[f.name] = [item if not hasattr(item, 'model_dump') else item.model_dump() for item in v]
-            elif hasattr(v, 'model_dump'):
-                d[f.name] = v.model_dump()
+                d[f.name] = [_dump(item) for item in v]
+            elif isinstance(v, dict):
+                d[f.name] = {k: _dump(val) for k, val in v.items()}
             else:
-                d[f.name] = v
+                d[f.name] = _dump(v)
         return d
 
 
@@ -296,8 +304,13 @@ class Usage:
 @dataclass
 class StreamChoice:
     index: int
-    delta: dict
+    delta: dict | None = None
+    message: dict | None = None
     finish_reason: str | None = None
+
+    def model_dump(self) -> dict:
+        import dataclasses
+        return dataclasses.asdict(self)
 
 
 @dataclass
@@ -310,6 +323,10 @@ class ChatCompletionResponse:
     usage: Usage | None = None
     system_fingerprint: str | None = None
 
+    def model_dump(self) -> dict:
+        import dataclasses
+        return dataclasses.asdict(self)
+
 
 @dataclass
 class TokenUsage:
@@ -320,6 +337,10 @@ class TokenUsage:
     @property
     def total(self) -> int:
         return self.prompt_tokens + self.completion_tokens
+
+    def model_dump(self) -> dict:
+        import dataclasses
+        return dataclasses.asdict(self)
 
 
 @dataclass

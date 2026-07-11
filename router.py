@@ -31,7 +31,7 @@ from .models import (
     Usage,
 )
 from .circuit_breaker import CircuitBreaker
-from .provider_gateway import ProviderGateway, ProviderCallResult, ProviderAPIError, ProviderTimeoutError, ProviderUnavailableError
+from .provider_gateway import ProviderGateway, ProviderCallResult, ProviderGatewayError, ProviderAPIError, ProviderTimeoutError, ProviderUnavailableError
 from .telemetry import TelemetryStore, TelemetryQuery
 from .config import RouterConfig
 from .models import BudgetConfig
