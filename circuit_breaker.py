@@ -1,0 +1,310 @@
+"""
+hermes_routing/circuit_breaker.py — Async circuit breaker with SQLite persistence.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .models import CircuitBreakerConfig, CircuitState, ProviderHealth
+
+log = logging.getLogger("hermes.routing.circuit_breaker")
+
+
+@dataclass
+class CircuitBreakerState:
+    """Persisted circuit breaker state."""
+    provider: str
+    state: CircuitState = CircuitState.CLOSED
+    failures: int = 0
+    successes: int = 0
+    last_failure: float | None = None
+    last_success: float | None = None
+    consecutive_failures: int = 0
+    consecutive_successes: int = 0
+    half_open_probes: int = 0
+    updated_at: float = 0.0
+
+
+class CircuitBreaker:
+    """
+    Async circuit breaker with SQLite persistence.
+
+    States: CLOSED (normal) -> OPEN (failing) -> HALF_OPEN (testing) -> CLOSED
+
+    Locking discipline to avoid deadlock:
+      * Public async methods acquire `self._lock` exactly once, then call the
+        private ``_`` helpers (which are lockless) — never the reverse. This
+        prevents the classic asyncio.Lock reentrancy deadlock where a method
+        that already holds the lock calls another method that tries to acquire
+        the same non-reentrant lock.
+      * Read-only helpers (`async_get_health`, `async_get_state`,
+        `async_can_execute`) take the lock themselves and call only lockless
+        private helpers.
+    """
+
+    def __init__(self, config: CircuitBreakerConfig, db_path: str = "circuit_breaker.db"):
+        self.config = config
+        self.db_path = db_path
+        self._states: dict[str, CircuitBreakerState] = {}
+        self._lock = asyncio.Lock()
+        self._init_db()
+
+    def _init_db(self) -> None:
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS circuit_breakers (
+                    provider TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    failures INTEGER DEFAULT 0,
+                    successes INTEGER DEFAULT 0,
+                    last_failure REAL,
+                    last_success REAL,
+                    consecutive_failures INTEGER DEFAULT 0,
+                    consecutive_successes INTEGER DEFAULT 0,
+                    half_open_probes INTEGER DEFAULT 0,
+                    updated_at REAL NOT NULL
+                )
+            """)
+
+    def _load_state(self, provider: str) -> CircuitBreakerState:
+        """Load state from database (synchronous, runs in executor)."""
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM circuit_breakers WHERE provider = ?", (provider,)
+            ).fetchone()
+            if row:
+                return CircuitBreakerState(
+                    provider=row[0],
+                    state=CircuitState(row[1]),
+                    failures=row[2],
+                    successes=row[3],
+                    last_failure=row[4],
+                    last_success=row[5],
+                    consecutive_failures=row[6],
+                    consecutive_successes=row[7],
+                    half_open_probes=row[8],
+                    updated_at=row[9],
+                )
+            return CircuitBreakerState(provider=provider)
+
+    async def _load_state_async(self, provider: str) -> CircuitBreakerState:
+        """Load state from DB off the event loop."""
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self._load_state, provider)
+
+    def _save_state(self, state: CircuitBreakerState) -> None:
+        """Save state to database (synchronous, runs in executor)."""
+        state.updated_at = time.time()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                INSERT INTO circuit_breakers (
+                    provider, state, failures, successes, last_failure,
+                    last_success, consecutive_failures, consecutive_successes,
+                    half_open_probes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider) DO UPDATE SET
+                    state=excluded.state,
+                    failures=excluded.failures,
+                    successes=excluded.successes,
+                    last_failure=excluded.last_failure,
+                    last_success=excluded.last_success,
+                    consecutive_failures=excluded.consecutive_failures,
+                    consecutive_successes=excluded.consecutive_successes,
+                    half_open_probes=excluded.half_open_probes,
+                    updated_at=excluded.updated_at
+            """, (
+                state.provider, state.state.value, state.failures, state.successes,
+                state.last_failure, state.last_success, state.consecutive_failures,
+                state.consecutive_successes, state.half_open_probes, state.updated_at
+            ))
+
+    async def _save_state_async(self, state: CircuitBreakerState) -> None:
+        """Save state to DB off the event loop."""
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self._save_state, state)
+
+    # ── Private lockless state accessors (callers hold self._lock) ────────────
+
+    def _get_cached_state(self, provider: str) -> CircuitBreakerState:
+        """Return cached state, loading it lazily. Lockless — caller holds lock."""
+        if provider not in self._states:
+            self._states[provider] = self._load_state(provider)
+        return self._states[provider]
+
+    # ── Public read-only methods (acquire lock once) ──────────────────────────
+
+    async def async_get_health(self, provider: str) -> ProviderHealth:
+        """Get provider health from circuit breaker state."""
+        async with self._lock:
+            state = self._get_cached_state(provider)
+            return ProviderHealth(
+                provider=provider,
+                state=state.state,
+                failures=state.failures,
+                successes=state.successes,
+                last_failure=state.last_failure,
+                last_success=state.last_success,
+                consecutive_failures=state.consecutive_failures,
+                consecutive_successes=state.consecutive_successes,
+                last_error=None,
+                half_open_probes=state.half_open_probes,
+            )
+
+    async def async_get_state(self, provider: str) -> CircuitBreakerState:
+        """Get full circuit breaker state."""
+        async with self._lock:
+            return self._get_cached_state(provider)
+
+    async def async_can_execute(self, provider: str) -> tuple[bool, str]:
+        """
+        Check if request can execute.
+        Returns (allowed, reason).
+        """
+        async with self._lock:
+            state = self._get_cached_state(provider)
+            now = time.time()
+
+            if state.state == CircuitState.CLOSED:
+                return True, "closed"
+
+            if state.state == CircuitState.OPEN:
+                # Check if timeout has passed to transition to HALF_OPEN
+                if state.last_failure and (now - state.last_failure) >= self.config.timeout_seconds:
+                    state.state = CircuitState.HALF_OPEN
+                    state.half_open_probes = 0
+                    await self._save_state_async(state)
+                    log.info(f"Circuit breaker {provider}: OPEN -> HALF_OPEN")
+                    return True, "half_open"
+                return False, f"open (retry after {self.config.timeout_seconds - (now - (state.last_failure or 0)):.0f}s)"
+
+            if state.state == CircuitState.HALF_OPEN:
+                if state.half_open_probes < self.config.half_open_max_calls:
+                    return True, "half_open"
+                return False, "half_open_max_probes"
+
+            return False, "unknown_state"
+
+    # ── Public mutating methods (acquire lock once; call lockless helpers) ─────
+
+    async def async_record_success(self, provider: str) -> None:
+        """Record a successful call."""
+        async with self._lock:
+            state = self._get_cached_state(provider)
+            state.successes += 1
+            state.consecutive_successes += 1
+            state.consecutive_failures = 0
+            state.last_success = time.time()
+
+            if state.state == CircuitState.HALF_OPEN:
+                if state.consecutive_successes >= self.config.success_threshold:
+                    state.state = CircuitState.CLOSED
+                    state.consecutive_failures = 0
+                    state.consecutive_successes = 0
+                    state.half_open_probes = 0
+                    log.info(f"Circuit breaker {provider}: HALF_OPEN -> CLOSED")
+                else:
+                    state.half_open_probes += 1
+
+            await self._save_state_async(state)
+
+    async def async_record_failure(self, provider: str, error: str) -> None:
+        """Record a failed call."""
+        async with self._lock:
+            state = self._get_cached_state(provider)
+            state.failures += 1
+            state.consecutive_failures += 1
+            state.consecutive_successes = 0
+            state.last_failure = time.time()
+
+            if state.state == CircuitState.HALF_OPEN:
+                state.state = CircuitState.OPEN
+                state.half_open_probes = 0
+                log.warning(f"Circuit breaker {provider}: HALF_OPEN -> OPEN (failure in probe)")
+            elif state.state == CircuitState.CLOSED:
+                if state.consecutive_failures >= self.config.failure_threshold:
+                    state.state = CircuitState.OPEN
+                    log.warning(f"Circuit breaker {provider}: CLOSED -> OPEN ({state.consecutive_failures} consecutive failures)")
+
+            await self._save_state_async(state)
+
+    async def async_reset(self, provider: str) -> None:
+        """Manually reset circuit breaker to CLOSED."""
+        async with self._lock:
+            state = self._get_cached_state(provider)
+            state.state = CircuitState.CLOSED
+            state.consecutive_failures = 0
+            state.consecutive_successes = 0
+            state.half_open_probes = 0
+            await self._save_state_async(state)
+            log.info(f"Circuit breaker {provider}: MANUALLY RESET -> CLOSED")
+
+    async def async_get_all_states(self) -> dict[str, CircuitBreakerState]:
+        """Get all circuit breaker states (snapshot; not cached under lock)."""
+
+        def _load_all() -> dict[str, CircuitBreakerState]:
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute("SELECT * FROM circuit_breakers").fetchall()
+                return {
+                    row[0]: CircuitBreakerState(
+                        provider=row[0],
+                        state=CircuitState(row[1]),
+                        failures=row[2],
+                        successes=row[3],
+                        last_failure=row[4],
+                        last_success=row[5],
+                        consecutive_failures=row[6],
+                        consecutive_successes=row[7],
+                        half_open_probes=row[8],
+                        updated_at=row[9],
+                    )
+                    for row in rows
+                }
+
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, _load_all)
+
+    async def close(self) -> None:
+        """Close any open connections."""
+        pass
+
+
+# Synchronous wrappers for convenience
+class SyncCircuitBreaker:
+    """Synchronous wrapper for non-async contexts."""
+
+    def __init__(self, circuit_breaker: CircuitBreaker):
+        self._cb = circuit_breaker
+        self._loop = None
+
+    def _run(self, coro):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+        return loop.run_until_complete(coro)
+
+    def get_health(self, provider: str) -> ProviderHealth:
+        return self._run(self._cb.async_get_health(provider))
+
+    def can_execute(self, provider: str) -> tuple[bool, str]:
+        return self._run(self._cb.async_can_execute(provider))
+
+    def record_success(self, provider: str) -> None:
+        return self._run(self._cb.async_record_success(provider))
+
+    def record_failure(self, provider: str, error: str) -> None:
+        return self._run(self._cb.async_record_failure(provider, error))
+
+    def get_state(self, provider: str) -> CircuitBreakerState:
+        return self._run(self._cb.async_get_state(provider))
+
+    def reset(self, provider: str) -> None:
+        return self._run(self._cb.async_reset(provider))

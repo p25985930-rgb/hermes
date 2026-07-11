@@ -1,0 +1,321 @@
+"""
+hermes_routing/config.py — router.yaml loader with hot-reload + env expansion.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .models import (
+    BudgetConfig,
+    CircuitBreakerConfig,
+    ClassificationConfig,
+    HedgingConfig,
+    LocalProviderConfig,
+    ProviderPolicyConfig,
+    ProviderSpec,
+    RouterConfig,
+    RoutePolicyInternal,
+    TelemetryConfig,
+)
+from .contract import Policy, ProviderTier, Route
+
+log = logging.getLogger("hermes.routing.config")
+DEFAULT_PATH = Path(__file__).parent / "router.yaml"
+_ENV_RE = re.compile(r"\$\{([^}]+)\}")
+
+
+def _expand(v: Any) -> Any:
+    """Recursively expand ${ENV_VAR} in strings."""
+    if isinstance(v, str):
+        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), v)
+    if isinstance(v, dict):
+        return {k: _expand(val) for k, val in v.items()}
+    if isinstance(v, list):
+        return [_expand(i) for i in v]
+    return v
+
+
+class RouteConfig:
+    """Thread-safe router.yaml loader with hot-reload support."""
+
+    def __init__(self, path: Path = DEFAULT_PATH):
+        self.path = path
+        self._raw: dict = {}
+        self._mtime: float = 0.0
+        self._lock = threading.RLock()
+        self._load()
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self.path.exists():
+                raise FileNotFoundError(
+                    f"router.yaml not found at {self.path}\n"
+                    f"Copy router.yaml.example from the plugin repo."
+                )
+            mtime = self.path.stat().st_mtime
+            if mtime != self._mtime:
+                with open(self.path) as f:
+                    self._raw = _expand(yaml.safe_load(f) or {})
+                self._mtime = mtime
+                log.info(f"router.yaml loaded ({self.path})")
+
+    def _c(self) -> dict:
+        self._load()
+        return self._raw
+
+    def replace_raw(self, section: str, key: str, value: Any) -> None:
+        """Test/utility hook: patch a value in a top-level config section in memory.
+
+        Operates on the already-loaded raw dict (after env expansion). Used by the
+        test suite to redirect DB paths without touching the config file on disk.
+        """
+        with self._lock:
+            self._c().setdefault(section, {})[key] = value
+
+    def reload(self) -> None:
+        """Force reload from disk."""
+        with self._lock:
+            self._mtime = 0.0
+            self._load()
+
+    # ── Accessors ─────────────────────────────────────────────────────────────
+
+    def openrouter_key(self) -> str:
+        return self._c().get("openrouter_key", os.environ.get("OPENROUTER_API_KEY", ""))
+
+    def route(self, name: str) -> dict:
+        routes = self._c().get("routes", {})
+        return routes.get(name, routes.get("chat", {}))
+
+    def route_names(self) -> list[str]:
+        return list(self._c().get("routes", {}).keys())
+
+    def provider_policy(self) -> ProviderPolicyConfig:
+        pp = self._c().get("provider_policy", {})
+        return ProviderPolicyConfig(
+            data_collection=pp.get("data_collection", "deny"),
+            allow_fallbacks=pp.get("allow_fallbacks", True),
+            sort_default=pp.get("sort_default", "throughput"),
+        )
+
+    def hedge_rule(self, route: str) -> dict | None:
+        rules = self._c().get("hedging", {}).get("rules", {})
+        r = rules.get(route, {})
+        return None if (not r or r.get("threshold_ms") == "disabled") else r
+
+    def circuit_cfg(self) -> CircuitBreakerConfig:
+        cb = self._c().get("circuit_breaker", {})
+        return CircuitBreakerConfig(
+            failure_threshold=cb.get("failure_threshold", 5),
+            success_threshold=cb.get("success_threshold", 2),
+            timeout_seconds=cb.get("timeout_seconds", 30.0),
+            half_open_max_calls=cb.get("half_open_max_calls", 3),
+        )
+
+    def telemetry_cfg(self) -> TelemetryConfig:
+        tel = self._c().get("telemetry", {})
+        return TelemetryConfig(
+            enabled=tel.get("enabled", True),
+            db_path=tel.get("db_path", "telemetry.db"),
+            retention_days=tel.get("retention_days", 30),
+            batch_size=tel.get("batch_size", 100),
+            flush_interval_seconds=tel.get("flush_interval_seconds", 5.0),
+        )
+
+    def local_cfg(self) -> LocalProviderConfig:
+        loc = self._c().get("local", {})
+        return LocalProviderConfig(
+            enabled=loc.get("enabled", True),
+            base_url=loc.get("base_url", "http://localhost:11434/v1"),
+            api_key_env=loc.get("api_key_env", "OLLAMA_API_KEY"),
+            default_model=loc.get("default_model", "llama3.2"),
+            models=loc.get("models", ["llama3.2", "llama3.1", "mistral", "codellama"]),
+        )
+
+    def policy_cfg(self) -> dict[str, Policy]:
+        policies = self._c().get("policies", {})
+        return {k: Policy(v) for k, v in policies.items()}
+
+    def budget_cfg(self, route: str) -> BudgetConfig:
+        b = self._c().get("budgets", {})
+        rc = b.get(route, b.get("default", {}))
+        return BudgetConfig(
+            daily_limit_usd=rc.get("daily_limit_usd", 10.0),
+            monthly_limit_usd=rc.get("monthly_limit_usd", 100.0),
+            alert_threshold_pct=rc.get("alert_threshold_pct", 0.8),
+        )
+
+    def classification_cfg(self) -> ClassificationConfig:
+        cls = self._c().get("classification", {})
+        return ClassificationConfig(
+            enabled=cls.get("enabled", True),
+            model=cls.get("model", "local"),
+            threshold=cls.get("threshold", 0.7),
+            fallback_route=Route(cls.get("fallback_route", "chat")),
+        )
+
+    def providers_cfg(self) -> dict[str, dict]:
+        return self._c().get("providers", {})
+
+    def openrouter_models_cfg(self) -> dict:
+        return self._c().get("openrouter_models", {})
+
+    def build_router_config(self) -> RouterConfig:
+        """Build complete RouterConfig from loaded YAML."""
+        raw = self._c()
+
+        # Build provider specs
+        providers = {}
+        providers_cfg = raw.get("providers", {})
+        openrouter_models = raw.get("openrouter_models", {})
+
+        # Add configured providers
+        for name, cfg in providers_cfg.items():
+            providers[name] = ProviderSpec(
+                name=name,
+                tier=ProviderTier(cfg.get("tier", "paid")),
+                base_url=cfg.get("base_url", ""),
+                api_key_env=cfg.get("api_key_env", ""),
+                models=tuple(cfg.get("models", [])),
+                supports_streaming=cfg.get("supports_streaming", True),
+                supports_tools=cfg.get("supports_tools", True),
+                supports_vision=cfg.get("supports_vision", False),
+                max_context=cfg.get("max_context", 4096),
+                pricing_per_1k_in=cfg.get("pricing_per_1k_in", 0.0),
+                pricing_per_1k_out=cfg.get("pricing_per_1k_out", 0.0),
+                rpm_limit=cfg.get("rpm_limit", 60),
+                tpm_limit=cfg.get("tpm_limit", 100_000),
+                headers=cfg.get("headers", {}),
+                extra=cfg.get("extra", {}),
+            )
+
+        # Add OpenRouter models as virtual provider
+        if openrouter_models:
+            providers["openrouter"] = ProviderSpec(
+                name="openrouter",
+                tier=ProviderTier.PAID,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                models=tuple(openrouter_models.keys()),
+                supports_streaming=True,
+                supports_tools=True,
+                supports_vision=True,
+                max_context=128000,
+                pricing_per_1k_in=0.0,
+                pricing_per_1k_out=0.0,
+                rpm_limit=100,
+                tpm_limit=200_000,
+            )
+
+        # Add local provider
+        local_cfg = self.local_cfg()
+        if local_cfg.enabled:
+            providers["local"] = ProviderSpec(
+                name="local",
+                tier=ProviderTier.LOCAL,
+                base_url=local_cfg.base_url,
+                api_key_env=local_cfg.api_key_env,
+                models=tuple(local_cfg.models),
+                supports_streaming=True,
+                supports_tools=True,
+                supports_vision=False,
+                max_context=8192,
+                pricing_per_1k_in=0.0,
+                pricing_per_1k_out=0.0,
+                rpm_limit=1000,
+                tpm_limit=1_000_000,
+            )
+
+        # Build route policies
+        routes = {}
+        routes_cfg = raw.get("routes", {})
+        for name, rcfg in routes_cfg.items():
+            try:
+                route_enum = Route(name)
+            except ValueError:
+                route_enum = Route.CHAT
+
+            policy_name = rcfg.get("policy", "balanced")
+            try:
+                policy = Policy(policy_name)
+            except ValueError:
+                policy = Policy.BALANCED
+
+            hedge_cfg = self.hedge_rule(name)
+            hedge_enabled = hedge_cfg is not None
+            hedge_threshold = hedge_cfg.get("threshold_ms", 5000) if hedge_cfg else 5000
+
+            routes[name] = RoutePolicyInternal(
+                route=route_enum,
+                policy=policy,
+                max_latency_ms=rcfg.get("max_latency_ms"),
+                max_cost_per_1k=rcfg.get("max_cost_per_1k"),
+                min_quality=rcfg.get("min_quality"),
+                allow_fallback=rcfg.get("allow_fallback", True),
+                preferred_tiers=tuple(
+                    ProviderTier(t) for t in rcfg.get("preferred_tiers", ["free", "paid", "local"])
+                ),
+                hedge=hedge_enabled,
+                hedge_threshold_ms=hedge_threshold,
+            )
+
+        # Ensure default route exists
+        if "chat" not in routes:
+            routes["chat"] = RoutePolicyInternal(route=Route.CHAT, policy=Policy.BALANCED)
+
+        # Budgets
+        budgets = {}
+        for route_name in routes.keys():
+            budgets[route_name] = self.budget_cfg(route_name)
+        if "default" not in budgets:
+            budgets["default"] = BudgetConfig()
+
+        return RouterConfig(
+            openrouter_key=self.openrouter_key(),
+            routes=routes,
+            provider_policy=self.provider_policy(),
+            circuit_breaker=self.circuit_cfg(),
+            hedging=HedgingConfig(
+                enabled=raw.get("hedging", {}).get("enabled", False),
+                threshold_ms=raw.get("hedging", {}).get("default_threshold_ms", 5000),
+                max_hedge_attempts=raw.get("hedging", {}).get("max_hedge_attempts", 1),
+            ),
+            telemetry=self.telemetry_cfg(),
+            local=local_cfg,
+            budgets=budgets,
+            classification=self.classification_cfg(),
+            providers=providers,
+            policies=self.policy_cfg(),
+            route_names=list(routes.keys()),
+        )
+
+
+# Global config instance
+_config: RouteConfig | None = None
+_config_lock = threading.Lock()
+
+
+def get_config(path: Path | None = None) -> RouteConfig:
+    """Get or create global config instance."""
+    global _config
+    with _config_lock:
+        if _config is None or path is not None:
+            _config = RouteConfig(path or DEFAULT_PATH)
+        return _config
+
+
+def reload_config() -> RouteConfig:
+    """Force reload global config."""
+    global _config
+    with _config_lock:
+        if _config is not None:
+            _config.reload()
+        return _config

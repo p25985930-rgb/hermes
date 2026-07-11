@@ -1,0 +1,267 @@
+# hermes_routing/router.yaml.example — Copy to router.yaml and customize
+# All values can use ${ENV_VAR} for environment variable expansion
+
+# OpenRouter API key (can also use OPENROUTER_API_KEY env var)
+openrouter_key: "${OPENROUTER_API_KEY}"
+
+# Provider configurations
+# Each provider needs: tier, base_url, api_key_env, models, and optional pricing/rate limits
+providers:
+  openrouter:
+    tier: "paid"           # free, paid, or local
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: "OPENROUTER_API_KEY"
+    models:
+      - "anthropic/claude-3.5-sonnet"
+      - "anthropic/claude-3-opus"
+      - "openai/gpt-4o"
+      - "openai/gpt-4o-mini"
+      - "google/gemini-pro-1.5"
+      - "meta-llama/llama-3.1-405b-instruct"
+      - "mistralai/mistral-large"
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: true
+    max_context: 128000
+    pricing_per_1k_in: 0.0      # Pricing handled by OpenRouter per-model
+    pricing_per_1k_out: 0.0
+    rpm_limit: 100
+    tpm_limit: 200000
+
+  anthropic:
+    tier: "paid"
+    base_url: "https://api.anthropic.com/v1"
+    api_key_env: "ANTHROPIC_API_KEY"
+    models:
+      - "claude-3-5-sonnet-20241022"
+      - "claude-3-opus-20240229"
+      - "claude-3-haiku-20240307"
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: true
+    max_context: 200000
+    pricing_per_1k_in: 3.00
+    pricing_per_1k_out: 15.00
+    rpm_limit: 50
+    tpm_limit: 40000
+
+  openai:
+    tier: "paid"
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "OPENAI_API_KEY"
+    models:
+      - "gpt-4o"
+      - "gpt-4o-mini"
+      - "gpt-4-turbo"
+      - "gpt-3.5-turbo"
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: true
+    max_context: 128000
+    pricing_per_1k_in: 2.50
+    pricing_per_1k_out: 10.00
+    rpm_limit: 60
+    tpm_limit: 150000
+
+  groq:
+    tier: "free"
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    models:
+      - "llama-3.1-70b-versatile"
+      - "llama-3.1-8b-instant"
+      - "mixtral-8x7b-32768"
+      - "gemma2-9b-it"
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: false
+    max_context: 32768
+    pricing_per_1k_in: 0.0
+    pricing_per_1k_out: 0.0
+    rpm_limit: 30
+    tpm_limit: 6000
+
+  together:
+    tier: "paid"
+    base_url: "https://api.together.xyz/v1"
+    api_key_env: "TOGETHER_API_KEY"
+    models:
+      - "meta-llama/Meta-Llama-3.1-405B-Instruct-Turbo"
+      - "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo"
+      - "mistralai/Mixtral-8x7B-Instruct-v0.1"
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: false
+    max_context: 32768
+    pricing_per_1k_in: 0.80
+    pricing_per_1k_out: 0.80
+    rpm_limit: 60
+    tpm_limit: 100000
+
+# OpenRouter model-specific configuration (optional, for routing rules)
+openrouter_models:
+  "anthropic/claude-3.5-sonnet":
+    tier: "paid"
+    max_context: 200000
+    strength: ["reasoning", "coding", "analysis"]
+  "openai/gpt-4o":
+    tier: "paid"
+    max_context: 128000
+    strength: ["general", "coding", "tools"]
+  "google/gemini-pro-1.5":
+    tier: "paid"
+    max_context: 1000000
+    strength: ["long_context", "analysis"]
+  "meta-llama/llama-3.1-405b-instruct":
+    tier: "paid"
+    max_context: 128000
+    strength: ["reasoning", "general"]
+
+# Route definitions — each route maps to a policy and constraints
+routes:
+  chat:
+    policy: "balanced"
+    max_latency_ms: 10000
+    max_cost_per_1k: 0.10
+    allow_fallback: true
+    preferred_tiers: ["free", "paid", "local"]
+    # hedging is configured globally, can be overridden per-route in hedging.rules
+
+  code:
+    policy: "best_quality"
+    max_latency_ms: 15000
+    max_cost_per_1k: 0.20
+    allow_fallback: true
+    preferred_tiers: ["paid", "free", "local"]
+
+  reasoning:
+    policy: "best_quality"
+    max_latency_ms: 30000
+    max_cost_per_1k: 0.50
+    allow_fallback: true
+    preferred_tiers: ["paid", "local"]
+
+  vision:
+    policy: "best_quality"
+    max_latency_ms: 15000
+    max_cost_per_1k: 0.30
+    allow_fallback: true
+    preferred_tiers: ["paid", "free"]
+
+  tool_use:
+    policy: "throughput"
+    max_latency_ms: 10000
+    max_cost_per_1k: 0.15
+    allow_fallback: true
+    preferred_tiers: ["paid", "free", "local"]
+
+  embedding:
+    policy: "cheapest"
+    max_latency_ms: 5000
+    max_cost_per_1k: 0.01
+    allow_fallback: true
+    preferred_tiers: ["free", "paid", "local"]
+
+  local:
+    policy: "local_first"
+    max_latency_ms: 30000
+    max_cost_per_1k: 0.0
+    allow_fallback: false
+    preferred_tiers: ["local"]
+
+# Provider policy defaults
+provider_policy:
+  data_collection: "deny"      # deny | allow | auto
+  allow_fallbacks: true
+  sort_default: "throughput"   # cost | latency | quality | throughput
+
+# Hedging configuration (fire parallel request if primary is slow)
+hedging:
+  enabled: false
+  default_threshold_ms: 5000
+  max_hedge_attempts: 1
+  rules:
+    # Per-route overrides (threshold_ms: "disabled" to disable for that route)
+    reasoning:
+      threshold_ms: 10000
+    code:
+      threshold_ms: 8000
+    local:
+      threshold_ms: "disabled"
+
+# Circuit breaker configuration
+circuit_breaker:
+  failure_threshold: 5        # consecutive failures before OPEN
+  success_threshold: 2        # consecutive successes in HALF_OPEN to CLOSE
+  timeout_seconds: 30.0       # time in OPEN before HALF_OPEN
+  half_open_max_calls: 3      # max probe calls in HALF_OPEN
+
+# Telemetry configuration
+telemetry:
+  enabled: true
+  db_path: "telemetry.db"
+  retention_days: 30
+  batch_size: 100
+  flush_interval_seconds: 5.0
+
+# Local provider (Ollama) configuration
+local:
+  enabled: true
+  base_url: "http://localhost:11434/v1"
+  api_key_env: "OLLAMA_API_KEY"
+  default_model: "llama3.2"
+  models:
+    - "llama3.2"
+    - "llama3.1"
+    - "mistral"
+    - "codellama"
+    - "phi3"
+
+# Budget configuration per route
+budgets:
+  chat:
+    daily_limit_usd: 10.0
+    monthly_limit_usd: 100.0
+    alert_threshold_pct: 0.8
+
+  code:
+    daily_limit_usd: 20.0
+    monthly_limit_usd: 200.0
+    alert_threshold_pct: 0.8
+
+  reasoning:
+    daily_limit_usd: 30.0
+    monthly_limit_usd: 300.0
+    alert_threshold_pct: 0.8
+
+  vision:
+    daily_limit_usd: 15.0
+    monthly_limit_usd: 150.0
+    alert_threshold_pct: 0.8
+
+  tool_use:
+    daily_limit_usd: 10.0
+    monthly_limit_usd: 100.0
+    alert_threshold_pct: 0.8
+
+  embedding:
+    daily_limit_usd: 2.0
+    monthly_limit_usd: 20.0
+    alert_threshold_pct: 0.8
+
+  local:
+    daily_limit_usd: 0.0
+    monthly_limit_usd: 0.0
+    alert_threshold_pct: 0.8
+
+  default:
+    daily_limit_usd: 10.0
+    monthly_limit_usd: 100.0
+    alert_threshold_pct: 0.8
+
+# Classification configuration (for auto-routing)
+classification:
+  enabled: true
+  model: "local"              # model to use for ML classification (future)
+  threshold: 0.7              # confidence threshold for rule-based classification
+  fallback_route: "chat"

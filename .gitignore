@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local/test artifacts
+*.db
+*.db-shm
+*.db-wal
+router.yaml
+.env
+
+# OS
+.DS_Store
+Thumbs.db
