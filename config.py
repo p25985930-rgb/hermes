@@ -29,6 +29,7 @@ from .contract import Policy, ProviderTier, Route
 
 log = logging.getLogger("hermes.routing.config")
 DEFAULT_PATH = Path(__file__).parent / "router.yaml"
+EXAMPLE_PATH = Path(__file__).parent / "router.yaml.example"
 _ENV_RE = re.compile(r"\$\{([^}]+)\}")
 
 
@@ -55,17 +56,38 @@ class RouteConfig:
 
     def _load(self) -> None:
         with self._lock:
-            if not self.path.exists():
-                raise FileNotFoundError(
-                    f"router.yaml not found at {self.path}\n"
-                    f"Copy router.yaml.example from the plugin repo."
+            # If the requested path is missing, gracefully fall back rather than
+            # throwing a raw FileNotFoundError. This matters in production: when the
+            # package is installed as a wheel, __file__-relative router.yaml does not
+            # exist (only router.yaml.example is shipped as package data), so a bare
+            # get_config() call would otherwise crash on first use.
+            source = self.path
+            if not source.exists() and self.path == DEFAULT_PATH and EXAMPLE_PATH.exists():
+                source = EXAMPLE_PATH
+                log.info(f"router.yaml not found at {self.path}; falling back to {EXAMPLE_PATH}")
+
+            if not source.exists():
+                # Neither the configured file nor the example exists. Initialize an
+                # empty config so the router can still be constructed (callers must
+                # supply providers/policies explicitly, or the global will be inert).
+                self._raw = {}
+                self._mtime = 0.0
+                log.warning(
+                    f"No router config found at {self.path} (and no {EXAMPLE_PATH}). "
+                    f"Initializing an empty RouterConfig."
                 )
-            mtime = self.path.stat().st_mtime
-            if mtime != self._mtime:
-                with open(self.path) as f:
-                    self._raw = _expand(yaml.safe_load(f) or {})
+                return
+
+            mtime = source.stat().st_mtime
+            if mtime != self._mtime or self._raw == {}:
+                try:
+                    with open(source) as f:
+                        self._raw = _expand(yaml.safe_load(f) or {})
+                except yaml.YAMLError as e:
+                    # Corrupt config must not silently produce an empty/working config.
+                    raise
                 self._mtime = mtime
-                log.info(f"router.yaml loaded ({self.path})")
+                log.info(f"router config loaded ({source})")
 
     def _c(self) -> dict:
         self._load()

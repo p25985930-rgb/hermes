@@ -50,6 +50,12 @@ test = [
 [tool.setuptools]
 package-dir = {"hermes_routing" = "."}
 packages = ["hermes_routing"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+# Ship the example config inside the package so get_config() can fall back to it
+# when the real router.yaml is absent (e.g. in an installed wheel).
+hermes_routing = ["router.yaml.example"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
