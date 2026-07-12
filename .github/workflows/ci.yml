@@ -35,7 +35,11 @@ jobs:
       - name: Install package + dev & lint tooling
         run: |
           python -m pip install --upgrade pip
-          pip install ".[dev]" ruff mypy pytest build
+          pip install ".[dev]"
+          # Pin linter/test versions so CI matches the locally-validated gate
+          # exactly and cannot drift (a newer ruff changed isort behaviour
+          # and broke an earlier run on a fresh checkout).
+          pip install "ruff==0.15.21" "mypy==2.2.0" "pytest==9.1.1" "build==1.5.0"
 
       # ── 2. STATIC ANALYSIS GATES ─────────────────────────────────────────
       - name: Syntax regression check (compileall)
