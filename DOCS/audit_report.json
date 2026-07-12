@@ -1,0 +1,41 @@
+{
+  "tool": "audit_report",
+  "schema_version": 1,
+  "timestamp": "2026-07-12T10:44:53+00:00",
+  "repo": "C:\\Users\\aiaio\\.hermes\\plugins\\hermes_routing",
+  "commit_hash": "69a653d41f6a8dd0b8a9c9c993fbb2ab56598818",
+  "commit_short": "69a653d",
+  "branch": "master",
+  "version": "1.0.0",
+  "invariant_status": "pass",
+  "invariant_violations": [],
+  "frozen_file_status": "clean",
+  "frozen_files_modified": [],
+  "test_count": 73,
+  "test_status": "pass",
+  "test_failed": 0,
+  "test_deselected": 1,
+  "wheel_status": "installed",
+  "wheel_version": "1.0.0",
+  "entry_point_status": "ok",
+  "entry_points": {
+    "hermes.plugins": {
+      "routing": "hermes_routing.plugin:HermesRoutingPlugin"
+    },
+    "hermes_agent.plugins": {
+      "hermes_routing": "hermes_routing.adapter"
+    }
+  },
+  "diagnostic_status": "ok",
+  "diagnostic_summary": {
+    "provider_count": 2,
+    "telemetry_total": 68,
+    "db_status": {
+      "circuit_breaker": "ok",
+      "budgets": "ok",
+      "telemetry": "ok"
+    }
+  },
+  "warnings": [],
+  "overall": "HEALTHY"
+}

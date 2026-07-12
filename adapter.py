@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 from .router import Router
@@ -35,10 +36,61 @@ log = logging.getLogger("hermes.routing.adapter")
 _plugin = None
 _router = None
 _live_provider_key = "hermes"
-# Last routing decision produced by the middleware for the current request,
-# consumed by the feedback hooks (Hermes does not thread the stashed decision
-# dict through to post_api_request / api_request_error).
+# Per-request routing decision stash. Hermes passes a request-scoped
+# correlation id (api_request_id / task_id / turn_id) to BOTH the
+# ``llm_request`` middleware and the ``api_request_error`` / ``post_api_request``
+# feedback hooks, so we key the stash by that id. This makes concurrent
+# requests' decisions independent: the previous single global slot was
+# overwritten by interleaving requests (PHASE 2.2). The map is bounded by a
+# TTL sweep + hard cap (PHASE 3.1, Issue 1) so a request whose feedback hook
+# never fires (cancelled / dropped / hook not emitted) cannot leak memory.
+_decisions: dict[str, dict] = {}
+# Insertion timestamps (monotonic) backing the TTL sweep. Kept in lock-step
+# with ``_decisions`` (both set on insert, both cleared on consume/reap) so the
+# two maps can never drift in size.
+_decision_times: dict[str, float] = {}
+# Bounds for the deterministic cleanup (PHASE 3.1, Issue 1).
+_DECISION_TTL_SECONDS = 300.0    # a real hook fires in ms; this only catches orphans
+_DECISION_MAX_ENTRIES = 4096      # hard upper bound on map size (no unbounded growth)
+# Backward-compat single-slot mirror. USED ONLY for genuinely id-less callers
+# (legacy Hermes paths / some tests) where no correlation id is supplied.
+# Id-bearing requests (the normal Hermes runtime) NEVER read or write this
+# (PHASE 3.1, Issue 2), so they cannot clobber one another through it.
 _last_decision: dict | None = None
+
+
+def _reap_decisions(now: float | None = None) -> None:
+    """Deterministic cleanup of the per-request decision map (PHASE 3.1, Issue 1).
+
+    Two safety nets bound the map's size so a request whose feedback hook never
+    fires cannot leak memory:
+
+      * TTL — entries older than ``_DECISION_TTL_SECONDS`` are discarded. A real
+        hook fires within milliseconds, far inside the TTL window, so a
+        still-in-flight request is never swept.
+      * Hard cap — if the map still exceeds ``_DECISION_MAX_ENTRIES`` after the
+        TTL sweep, the oldest entries are evicted until it fits. This guarantees
+        a fixed upper bound regardless of request volume or hook behaviour.
+
+    Called synchronously from the middleware insert path. No background thread,
+    so it cannot interact with the separate event-loop / circuit-breaker
+    threading concerns elsewhere in the runtime.
+    """
+    now = now if now is not None else time.monotonic()
+    # 1. TTL sweep — drop entries whose hook window has long since passed.
+    expired = [
+        cid for cid, ts in _decision_times.items() if now - ts > _DECISION_TTL_SECONDS
+    ]
+    for cid in expired:
+        _decision_times.pop(cid, None)
+        _decisions.pop(cid, None)
+    # 2. Hard-cap eviction (oldest first) if still over budget.
+    if len(_decisions) > _DECISION_MAX_ENTRIES:
+        overflow = len(_decisions) - _DECISION_MAX_ENTRIES
+        oldest = sorted(_decision_times.items(), key=lambda kv: kv[1])[:overflow]
+        for cid, _ in oldest:
+            _decision_times.pop(cid, None)
+            _decisions.pop(cid, None)
 
 
 def _get_plugin(config_path: str | None = None):
@@ -194,14 +246,41 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     if decision.model and decision.model != model:
         request["model"] = decision.model
 
-    # Stash the decision so feedback hooks can credit the right provider.
-    global _last_decision
-    _last_decision = {
+    # Stash the decision keyed by Hermes' request correlation id so that the
+    # feedback hooks can credit the right provider even when requests are
+    # interleaved (PHASE 2.2: a single shared global was overwritten). The
+    # correlation id is present in both the middleware and the feedback hooks
+    # (api_request_id -> task_id -> turn_id). Hermes calls those within a single
+    # event loop, so distinct ids never collide. With no id (legacy/testing),
+    # fall back to the module-global mirror so id-less behaviour is unchanged.
+    decision_dict = {
         "provider": decision.provider,
         "model": decision.model,
         "base_url": decision.base_url,
         "route": route,
     }
+    correlation_id = (
+        kwargs.get("api_request_id") or kwargs.get("task_id") or kwargs.get("turn_id")
+    )
+    if correlation_id:
+        # Id-bearing request: stash under its own key ONLY. Bounded cleanup
+        # (TTL + hard cap) runs on insert so an orphaned entry (hook never
+        # fires) can never grow the map without bound (PHASE3.1, Issue1).
+        cid = str(correlation_id)
+        _decisions[cid] = decision_dict
+        _decision_times[cid] = time.monotonic()
+        _reap_decisions()
+        # NOTE: the backward-compat mirror is intentionally NOT written here
+        # (PHASE3.1, Issue2) — id-bearing requests must never depend on or
+        # overwrite the single global slot, which would reintroduce the
+        # PHASE2.2 cross-request clobber for id-less callers.
+    else:
+        # Genuinely id-less caller (legacy / some tests): fall back to the
+        # single-slot mirror so id-less behaviour is unchanged. This path is
+        # NOT concurrency-safe by design (documented), but the primary Hermes
+        # runtime always supplies a correlation id and never reaches it.
+        global _last_decision
+        _last_decision = decision_dict
     log.info(
         f"Routing -> provider={decision.provider} model={decision.model} "
         f"base_url={decision.base_url} (reason: {decision.reason})"
@@ -238,20 +317,43 @@ def _log_cb_state(provider: str, label: str) -> None:
 
 def _consume_decision(**kwargs: Any) -> tuple[str, str]:
     """Resolve the (provider, route) for feedback from the routing decision
-    made by the middleware for this request, then falling back to the hook's
+    made by the middleware for THIS request, then falling back to the hook's
     own ``provider`` kwarg / ``model``-derived route, then the live defaults.
 
-    The stash is single-use per request: it is cleared so the next request
-    cannot inherit a stale provider/route.
+    Attribution is request-scoped: the middleware keyed the decision by Hermes'
+    correlation id (api_request_id / task_id / turn_id), which the feedback
+    hooks also receive, so each request's hook looks up its own decision — even
+    when requests are interleaved (PHASE 2.2).
+
+    The backward-compat mirror ``_last_decision`` is used ONLY when the request
+    carries NO correlation id (genuinely id-less: legacy Hermes paths / some
+    tests). It is the single global slot, so it is NOT concurrency-safe and must
+    not be touched by id-bearing requests — which is why the middleware no
+    longer writes it for them (PHASE3.1, Issue2). With no correlation id the
+    mirror is read-and-cleared so a later id-less request cannot inherit a
+    stale provider/route; other in-flight id-bearing requests keep their own
+    entries in ``_decisions`` and are unaffected.
     """
-    global _last_decision
-    decision = _last_decision or {}
+    correlation_id = (
+        kwargs.get("api_request_id") or kwargs.get("task_id") or kwargs.get("turn_id")
+    )
+    decision: dict = {}
+    if correlation_id:
+        cid = str(correlation_id)
+        decision = _decisions.pop(cid, {})
+        # Keep the timestamp map in lock-step with the decision map so the two
+        # can never drift in size (PHASE3.1, Issue1).
+        _decision_times.pop(cid, None)
+    if not decision:
+        # Id-less / legacy fallback: use and clear the backward-compat mirror.
+        global _last_decision
+        decision = _last_decision or {}
+        _last_decision = None
     provider = decision.get("provider") or kwargs.get("provider") or _live_provider_key
     # Derive the route for budget reconciliation. Prefer the classified route
     # from the routing decision; otherwise infer from the hook's response model
     # is not reliable, so fall back to "chat" (the default budget bucket).
     route = decision.get("route") or "chat"
-    _last_decision = None  # single-use per request
     return provider, route
 
 
