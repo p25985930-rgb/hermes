@@ -46,6 +46,7 @@ from .models import (
     ProviderSpec as InternalProviderSpec,
 )
 from .plugin import HermesRoutingPlugin, get_plugin, shutdown_plugin
+from .adapter import register as register  # Hermes plugin entry point (register(ctx))
 from .provider_gateway import (
     ProviderAPIError,
     ProviderCallResult,

@@ -134,6 +134,21 @@ class RouteResponseInternal:
 
 
 @dataclass
+class Decision:
+    """Synchronous routing decision returned by ``Router.decide()``.
+
+    Carries everything the caller (the Hermes plugin adapter) needs to
+    rewrite an outgoing LLM request — without the router executing it.
+    """
+    provider: str
+    model: str
+    base_url: str
+    api_key_env: str
+    reason: str = ""
+    score: float = 0.0
+
+
+@dataclass
 class TelemetryRecord:
     """Telemetry record for storage."""
     id: str

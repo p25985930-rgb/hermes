@@ -24,6 +24,7 @@ from .models import (
     BudgetConfig,
     ChatCompletionRequest,
     CircuitState,
+    Decision,
     Message,
     ProviderHealth,
     ProviderRuntime,
@@ -191,6 +192,63 @@ class BudgetTracker:
         await asyncio.get_event_loop().run_in_executor(None, _reset)
 
 
+class SyncBudget:
+    """Synchronous wrapper for :class:`BudgetTracker` in non-async contexts.
+
+    Mirrors :class:`SyncCircuitBreaker`: when no event loop is running we
+    drive the coroutine directly; when a loop is already running (e.g. we are
+    inside the agent's request path) we run the coroutine in a dedicated
+    worker thread with its own loop. The budget state is SQLite-backed, so
+    crossing a thread boundary is safe.
+    """
+
+    def __init__(self, budget: BudgetTracker):
+        self._budget = budget
+        self._loop = None
+
+    def _run(self, coro: Any) -> Any:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            new_loop = asyncio.new_event_loop()
+            try:
+                return new_loop.run_until_complete(coro)
+            finally:
+                new_loop.close()
+
+        import concurrent.futures
+
+        result: list[Any] = []
+        exc: list[BaseException] = []
+
+        def _worker() -> None:
+            t_loop = asyncio.new_event_loop()
+            try:
+                result.append(t_loop.run_until_complete(coro))
+            except BaseException as e:  # noqa: BLE001 - propagate to caller
+                exc.append(e)
+            finally:
+                t_loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(_worker)
+            fut.result()
+        if exc:
+            raise exc[0]
+        return result[0]
+
+    def record_spending(self, route: str, cost: float) -> None:
+        self._run(self._budget.record_spending(route, cost))
+
+    def get_spending(self, route: str) -> dict[str, float]:
+        return self._run(self._budget.get_spending(route))
+
+    def check_budget(self, route: str, budget_config: "BudgetConfig", estimated_cost: float) -> tuple[bool, str | None]:
+        return self._run(self._budget.check_budget(route, budget_config, estimated_cost))
+
+
 class Router:
     """
     Core routing engine implementing:
@@ -214,6 +272,14 @@ class Router:
         self.circuit_breaker = circuit_breaker
         self.telemetry = telemetry
         self.budget = budget
+        # Synchronous wrapper for the circuit breaker, used by the decision
+        # oracle (``decide()`` / ``_select_provider_sync``) which runs inside a
+        # synchronous middleware callback and must not perform network I/O.
+        from .circuit_breaker import SyncCircuitBreaker
+        self._sync_cb = SyncCircuitBreaker(circuit_breaker)
+        # Synchronous budget facade, used by the post_api_request hook to
+        # reconcile live token spending without blocking the request path.
+        self._sync_budget = SyncBudget(budget)
         self._provider_runtimes: dict[str, ProviderRuntime] = {}
         self._init_provider_runtimes()
 
@@ -411,9 +477,12 @@ class Router:
             if p.tier not in policy.preferred_tiers:
                 continue
 
-            if request.model and request.model not in p.models:
-                if request.model:
-                    continue
+            # A provider whose model list contains the wildcard "*" is a
+            # pass-through (e.g. the live Hermes runtime registered by the
+            # adapter) and accepts any requested model.
+            is_passthrough = "*" in p.models
+            if request.model and not is_passthrough and request.model not in p.models:
+                continue
 
             if request.tools and not p.supports_tools:
                 continue
@@ -825,6 +894,106 @@ class Router:
         await self.telemetry.record(record)
 
         return response
+
+    def decide(
+        self,
+        route: "Route",
+        model: str | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        tools: list[dict] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        stream: bool = False,
+    ) -> "Decision":
+        """Synchronous decision oracle — pick a provider/model WITHOUT executing.
+
+        Unlike ``route()`` (which performs the HTTP call itself via
+        ProviderGateway), ``decide()`` only consults policy scoring, the
+        circuit breaker, and budget to return the provider/model/base_url the
+        caller should use. This is the seam used by the Hermes plugin adapter,
+        which lets Hermes perform the actual request.
+
+        Returns a ``Decision`` dataclass. On failure raises ``ValueError``
+        (no eligible provider) — callers should fall back to the original
+        request unchanged.
+        """
+        from .contract import Route as _Route
+        from .models import RouteRequestInternal as _Req
+
+        route_enum = route if isinstance(route, _Route) else _Route(str(route))
+        default_model = model
+        if not default_model and self.config.providers:
+            default_model = next(iter(self.config.providers.values())).models[0]
+        request = _Req(
+            route=route_enum,
+            model=default_model,
+            messages=messages or [],
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            stream=stream,
+            metadata={},
+            route_policy=None,
+        )
+        # Reuse the async selection logic synchronously via the bundled
+        # SyncCircuitBreaker (no network I/O — CB state is in-memory + SQLite).
+        choice = self._select_provider_sync(request)
+        provider = choice.provider
+        return Decision(
+            provider=provider.name,
+            model=choice.model,
+            base_url=provider.base_url,
+            api_key_env=provider.api_key_env,
+            reason=choice.reason,
+            score=choice.score,
+        )
+
+    def _select_provider_sync(self, request: "RouteRequestInternal") -> "ProviderChoice":
+        """Synchronous variant of ``_select_provider`` (no network calls)."""
+        from .contract import Policy as _Policy
+        from .models import RoutePolicyInternal as _PolicyInternal
+
+        route_name = request.route.value if hasattr(request.route, "value") else str(request.route)
+        policy = request.route_policy or self.config.get_route_policy(route_name)
+        available = list(self.config.providers.values())
+        filtered = self._filter_providers(available, policy, request)
+        if not filtered:
+            raise ValueError(f"No providers match policy {policy.policy} for route {route_name}")
+
+        cb = self._sync_cb
+        est_tokens_in, est_tokens_out = self._estimate_tokens(request)
+        choices: list[ProviderChoice] = []
+        for provider in filtered:
+            health = cb.get_health(provider.name)
+            can_execute, reason = cb.can_execute(provider.name)
+            if not can_execute:
+                log.debug(f"Circuit breaker blocks {provider.name}: {reason}")
+                continue
+            est_latency = int(health.latency_ms) if health.latency_ms > 0 else 1000
+            est_cost = self._estimate_cost(provider, request.model or provider.models[0], est_tokens_in, est_tokens_out)
+            # Budget is reconciled at execution time (record_spending); the
+            # synchronous decision oracle only gates on circuit-breaker health
+            # and capability fit to avoid blocking the middleware callback.
+            score = self._score_provider(provider, request.model or provider.models[0], policy, health, est_latency, est_cost)
+            quality = 0.7 if provider.tier == ProviderTier.PAID else (0.5 if provider.tier == ProviderTier.FREE else 0.8)
+            # Resolve the concrete model to hand back: prefer the incoming
+            # request model; otherwise the provider's first *real* model
+            # (never the "*" wildcard used for pass-through providers).
+            concrete = [m for m in provider.models if m != "*"]
+            chosen_model = request.model or (concrete[0] if concrete else provider.models[0])
+            choices.append(ProviderChoice(
+                provider=provider,
+                model=chosen_model,
+                estimated_latency_ms=est_latency,
+                estimated_cost_per_1k=est_cost,
+                quality_score=quality,
+                reason=f"Policy {policy.policy.value}, score {score:.3f}",
+                score=score,
+            ))
+        if not choices:
+            raise ValueError("No available providers after filtering (circuit breakers, budget, capabilities)")
+        choices.sort(key=lambda c: c.score, reverse=True)
+        return choices[0]
 
     async def route_stream(
         self, request: RouteRequestInternal

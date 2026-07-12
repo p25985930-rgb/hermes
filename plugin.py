@@ -51,6 +51,38 @@ class HermesRoutingPlugin(RouterPlugin):
         self._initialized = False
         self._shutdown_event = asyncio.Event()
 
+    def _build_core(self) -> None:
+        """Synchronously construct the non-IO components (gateway, circuit
+        breaker, budget, router, classifier) so the decision oracle and the
+        circuit-breaker feedback hooks are usable immediately — even when
+        ``register()`` is invoked from within a running event loop where the
+        async ``initialize()`` cannot be awaited inline.
+
+        Telemetry (which requires an async store creation) is intentionally
+        left for ``initialize()``; the decision path does not depend on it.
+        """
+        if self._router is not None:
+            return
+        if self._config is None:
+            self._config = get_config()
+        if self._router_config is None:
+            self._router_config = self._config.build_router_config()
+
+        self._gateway = ProviderGateway(timeout=60.0, max_connections=100, max_keepalive=20)
+        self._circuit_breaker = CircuitBreaker(
+            self._router_config.circuit_breaker,
+            db_path=str(self._config.path.parent / "circuit_breaker.db"),
+        )
+        self._budget = BudgetTracker(db_path=str(self._config.path.parent / "budgets.db"))
+        self._router = Router(
+            config=self._router_config,
+            gateway=self._gateway,
+            circuit_breaker=self._circuit_breaker,
+            telemetry=self._telemetry,
+            budget=self._budget,
+        )
+        self._classifier = Classifier(self._router_config.classification)
+
     async def initialize(self, config_path: str | None = None) -> None:
         """Initialize all plugin components."""
         if self._initialized:
@@ -63,6 +95,10 @@ class HermesRoutingPlugin(RouterPlugin):
         config_path_obj = Path(config_path) if config_path else None
         self._config = get_config(config_path_obj)
         self._router_config = self._config.build_router_config()
+
+        # Build core (sync) components first so the decision oracle is ready
+        # even before the async telemetry store is created.
+        self._build_core()
 
         # Initialize components
         self._gateway = ProviderGateway(

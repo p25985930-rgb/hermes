@@ -45,7 +45,8 @@ test = [
 ]
 
 [project.entry-points]
-"hermes.plugins" = {routing = "hermes_routing.plugin:HermesRoutingPlugin"}
+"hermes.plugins" = { routing = "hermes_routing.plugin:HermesRoutingPlugin" }
+"hermes_agent.plugins" = { hermes_routing = "hermes_routing.adapter" }
 
 [tool.setuptools]
 package-dir = {"hermes_routing" = "."}

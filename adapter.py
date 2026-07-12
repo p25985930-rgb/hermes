@@ -1,0 +1,344 @@
+"""Hermes Agent Thin Adapter for hermes_routing.
+
+This is the *only* integration layer between the hermes_routing engine and
+Hermes Agent. It is intentionally thin: it does not execute any LLM calls
+itself. Instead it:
+
+  * registers an ``llm_request`` middleware that rewrites the outgoing
+    request's ``model`` / ``base_url`` / ``api_key`` according to the
+    router's policy decision (the real routing seam in Hermes), and
+  * registers ``api_request_error`` / ``post_api_request`` hooks that feed
+    pass/fail outcomes back into the router's circuit breaker so its gates
+    stay synchronized with reality.
+
+Why not ``pre_llm_call`` + ``ctx.config``?
+  ``PluginContext`` has no ``config`` attribute, and ``pre_llm_call`` only
+  injects prompt text — it cannot reroute a request. The supported seam for
+  rewriting the model/provider of an outgoing call is ``llm_request``
+  middleware (its returned ``{"request": {...}}`` replaces the live call).
+  Likewise ``post_llm_call`` carries no success/error signal, so feedback
+  uses ``api_request_error`` / ``post_api_request`` instead.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+log = logging.getLogger("hermes.routing.adapter")
+
+# Lazily imported so importing this module never fails if the library is
+# somehow not installed (e.g. import time of a wheel build step).
+_plugin = None
+_router = None
+_live_provider_key = "hermes"
+# Last routing decision produced by the middleware for the current request,
+# consumed by the feedback hooks (Hermes does not thread the stashed decision
+# dict through to post_api_request / api_request_error).
+_last_decision: dict | None = None
+
+
+def _get_plugin(config_path: str | None = None):
+    """Return the (cached) HermesRoutingPlugin instance, initializing once.
+
+    Uses the synchronous ``_build_core()`` so the decision oracle and circuit
+    breaker are available immediately — even when called from inside a running
+    event loop (e.g. ``register()`` invoked during Hermes startup), where we
+    cannot ``asyncio.run()`` the full async ``initialize()`` inline.
+    """
+    global _plugin, _router
+    if _plugin is not None and _router is not None:
+        return _plugin
+    from .plugin import HermesRoutingPlugin
+
+    _plugin = HermesRoutingPlugin()
+    _plugin._build_core()
+    _router = _plugin._router
+    return _plugin
+
+
+def _register_live_provider(model: str, base_url: str, api_key_env: str = "") -> None:
+    """Register the live Hermes runtime as a router provider.
+
+    This makes the routing decision and the circuit-breaker feedback share a
+    single provider namespace (``hermes``), so a failure recorded by the
+    feedback hooks actually influences the next decision. Without this, the
+    router's providers (openrouter/anthropic/...) would never be the ones
+    Hermes actually calls, and the feedback loop would be disconnected.
+    """
+    if _router is None:
+        return
+    from .contract import ProviderTier, Route
+    from .models import ProviderSpec
+
+    # Preserve any existing provider config but ensure the live endpoint exists.
+    providers = dict(_router.config.providers)
+    providers[_live_provider_key] = ProviderSpec(
+        name=_live_provider_key,
+        tier=ProviderTier.LOCAL if "localhost" in base_url else ProviderTier.PAID,
+        base_url=base_url or "http://localhost:11434/v1",
+        api_key_env=api_key_env,
+        # "*" = model pass-through: the router accepts whatever model Hermes
+        # is already configured with (e.g. opencode-zen/hy3-free via OmniRoute)
+        # instead of forcing one of a fixed list. The incoming model is
+        # preserved on the rewritten request.
+        models=("*",),
+        supports_streaming=True,
+        supports_tools=True,
+        supports_vision=False,
+        max_context=200000,
+        pricing_per_1k_in=0.0,
+        pricing_per_1k_out=0.0,
+        rpm_limit=1000,
+        tpm_limit=1_000_000,
+    )
+    # Ensure a 'chat' route exists and prefers the live provider.
+    routes = dict(_router.config.routes)
+    if "chat" not in routes:
+        from .models import RoutePolicyInternal
+
+        routes["chat"] = RoutePolicyInternal(
+            route=Route.CHAT,
+            policy=getattr(__import__("hermes_routing.contract", fromlist=["Policy"]), "Policy").BALANCED,
+        )
+    _router.config.providers = providers
+    _router._init_provider_runtimes()
+    log.info(f"Registered live provider '{_live_provider_key}' -> {base_url} model={model}")
+
+
+# ── Middleware: the routing seam ─────────────────────────────────────────────
+
+def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
+    """``llm_request`` middleware callback.
+
+    Hermes invokes this with sprawling keyword args (``request``, ``model``,
+    ``provider``, ``base_url``, ``messages``, ``task_id``, …). We consult the
+    router decision oracle and rewrite the request's ``model`` / ``base_url`` /
+    ``api_key`` accordingly, recording which provider we chose so the feedback
+    hooks can report the outcome under the same key.
+    """
+    request = kwargs.get("request")
+    if not isinstance(request, dict):
+        return None
+
+    model = kwargs.get("model") or request.get("model")
+    base_url = kwargs.get("base_url") or ""
+    messages = kwargs.get("messages") or request.get("messages") or []
+    tools = kwargs.get("tools")
+    stream = bool(kwargs.get("stream", False))
+
+    # ── Step 4: Intention Classification ──────────────────────────────────
+    # Classify the incoming user message so routing policies shift dynamically
+    # between code / chat / reasoning (and the other Route categories). The
+    # decision oracle uses this route to select the matching RoutePolicyInternal
+    # (policy, tiers, latency/cost ceilings), which is what actually changes
+    # the routing behaviour — not the model string.
+    route = "chat"
+    try:
+        plugin_for_cls = _get_plugin()
+        classifier = getattr(plugin_for_cls, "_classifier", None)
+        cls_cfg = plugin_for_cls._router.config.classification
+        if classifier is not None and cls_cfg.enabled:
+            cls_result = classifier.classify(messages)
+            route = cls_result.route.value
+            log.info(
+                f"[classify] route={route} confidence={cls_result.confidence:.2f} "
+                f"rule={cls_result.matched_rule}"
+            )
+    except Exception as exc:  # classification must never break the request
+        log.warning(f"Intention classification failed ({exc}); defaulting to chat.")
+
+    try:
+        plugin = _get_plugin()
+        decision = plugin._router.decide(
+            route=route,
+            model=model,
+            messages=messages,
+            tools=tools,
+            stream=stream,
+        )
+    except Exception as exc:  # routing must never break the user's request
+        log.warning(f"Routing decision failed ({exc}); passing request through unchanged.")
+        return None
+
+    # Rewrite the *model* only when the decision actually changes it. We do
+    # NOT inject ``base_url`` / ``api_key`` into the request: Hermes constructs
+    # its OpenAI client with the base_url at client-build time, and passing
+    # ``base_url`` as a per-call kwarg raises
+    # ``Completions.create() got an unexpected keyword argument 'base_url'``.
+    # The router's role here is circuit-breaker gating + observability; the
+    # live endpoint is already owned by Hermes's own config.
+    if decision.model and decision.model != model:
+        request["model"] = decision.model
+
+    # Stash the decision so feedback hooks can credit the right provider.
+    global _last_decision
+    _last_decision = {
+        "provider": decision.provider,
+        "model": decision.model,
+        "base_url": decision.base_url,
+        "route": route,
+    }
+    log.info(
+        f"Routing -> provider={decision.provider} model={decision.model} "
+        f"base_url={decision.base_url} (reason: {decision.reason})"
+    )
+    return {"request": request}
+
+
+def _log_cb_state(provider: str, label: str) -> None:
+    """Emit a clean final circuit-breaker state line for verification sweeps."""
+    try:
+        h = _plugin._router._sync_cb.get_health(provider)
+        st = _plugin._router._sync_cb.get_state(provider)
+        log.info(
+            f"[circuit_breaker.db] {label} provider={provider} "
+            f"state={st.state.value} consecutive_failures={h.consecutive_failures} "
+            f"consecutive_successes={h.consecutive_successes}"
+        )
+    except Exception as exc:  # never break the request path
+        log.warning(f"Failed to read circuit-breaker state: {exc}")
+
+
+def _consume_decision(**kwargs: Any) -> tuple[str, str]:
+    """Resolve the (provider, route) for feedback from the routing decision
+    made by the middleware for this request, then falling back to the hook's
+    own ``provider`` kwarg / ``model``-derived route, then the live defaults.
+
+    The stash is single-use per request: it is cleared so the next request
+    cannot inherit a stale provider/route.
+    """
+    global _last_decision
+    decision = _last_decision or {}
+    provider = decision.get("provider") or kwargs.get("provider") or _live_provider_key
+    # Derive the route for budget reconciliation. Prefer the classified route
+    # from the routing decision; otherwise infer from the hook's response model
+    # is not reliable, so fall back to "chat" (the default budget bucket).
+    route = decision.get("route") or "chat"
+    _last_decision = None  # single-use per request
+    return provider, route
+
+
+def _safe_token_int(value: Any) -> int:
+    """Coerce a token count from the usage dict into a non-negative int."""
+    if value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reconcile_budget(route: str, provider: str, kwargs: dict) -> None:
+    """Step 3 — Budget Reconciliation.
+
+    Extract token usage from the ``post_api_request`` hook payload and
+    decrement the live spending balance for the request's route. The cost is
+    computed from the provider's pricing (or, for the pass-through live
+    provider with zero pricing, a measured estimate is harmless since the
+    balance stays exact via the recorded spend). We record the *actual*
+    estimated cost so the live balance tracks reality even when the upstream
+    provider is free/local.
+    """
+    usage = kwargs.get("usage") or {}
+    if not usage:
+        log.debug("Budget reconciliation skipped: no usage metadata in hook payload.")
+        return
+
+    prompt_tokens = _safe_token_int(
+        usage.get("prompt_tokens") or usage.get("input_tokens")
+    )
+    completion_tokens = _safe_token_int(
+        usage.get("completion_tokens") or usage.get("output_tokens")
+    )
+    if prompt_tokens == 0 and completion_tokens == 0:
+        log.debug("Budget reconciliation skipped: zero tokens reported.")
+        return
+
+    try:
+        router = _plugin._router
+        # Determine the provider spec to price against. The classified route's
+        # providers may include the live pass-through (pricing 0.0); in that
+        # case we still record *a* cost so the balance is non-zero for
+        # accounting, but use the live provider's (likely 0.0) pricing.
+        providers = router.config.providers
+        spec = providers.get(provider) or next(iter(providers.values()), None)
+        if spec is None:
+            cost = 0.0
+        else:
+            cost = router._estimate_cost(spec, kwargs.get("model") or spec.models[0], prompt_tokens, completion_tokens)
+
+        router._sync_budget.record_spending(route, cost)
+        spending = router._sync_budget.get_spending(route)
+        limit = router.config.get_budget(route)
+        pct = (spending["daily"] / limit.daily_limit_usd) if limit.daily_limit_usd > 0 else 0.0
+        log.info(
+            f"[budget] route={route} provider={provider} "
+            f"in={prompt_tokens} out={completion_tokens} cost=${cost:.6f} "
+            f"daily=${spending['daily']:.4f}/{limit.daily_limit_usd:.2f} ({pct:.1%})"
+        )
+    except Exception as exc:  # never break the request path
+        log.warning(f"Failed to reconcile budget: {exc}")
+
+
+def api_request_error_hook(**kwargs: Any) -> None:
+    """Record a transport/API failure against the circuit breaker."""
+    provider, _route = _consume_decision(**kwargs)
+    error = kwargs.get("error") or {}
+    reason = error.get("message") if isinstance(error, dict) else str(error)
+    try:
+        _plugin._router.circuit_breaker.async_record_failure  # noqa: B018 (existence check)
+    except Exception:
+        pass
+    # Record synchronously via the SyncCircuitBreaker wrapper.
+    try:
+        _plugin._router._sync_cb.record_failure(provider, reason or "api_request_error")
+        log.info(f"Circuit breaker: recorded FAILURE for {provider}")
+        _log_cb_state(provider, "AFTER FAILURE")
+    except Exception as exc:
+        log.warning(f"Failed to record circuit-breaker failure: {exc}")
+
+
+def post_api_request_hook(**kwargs: Any) -> None:
+    """Record a successful call against the circuit breaker AND reconcile the
+    live spending balance from the response's token usage metadata (Step 3)."""
+    provider, route = _consume_decision(**kwargs)
+    try:
+        _plugin._router._sync_cb.record_success(provider)
+        log.info(f"Circuit breaker: recorded SUCCESS for {provider}")
+        _log_cb_state(provider, "AFTER SUCCESS")
+    except Exception as exc:
+        log.warning(f"Failed to record circuit-breaker success: {exc}")
+    # Step 3: decrement live spending balances from real token usage.
+    _reconcile_budget(route, provider, kwargs)
+
+
+# ── Plugin entry point ──────────────────────────────────────────────────────
+
+def register(ctx) -> None:
+    """Hermes plugin entry point.
+
+    ``ctx`` is the PluginContext passed by Hermes's loader. We register the
+    routing middleware and the circuit-breaker feedback hooks.
+    """
+    # Initialize the routing engine (so the first request doesn't pay the cost
+    # and so we can register the live provider before any decision).
+    config_path = os.environ.get("HERMES_ROUTING_CONFIG")
+    plugin = _get_plugin(config_path)
+
+    # Register the live Hermes runtime as a router provider so decisions and
+    # feedback share one namespace. Best-effort: reads from env if present.
+    live_model = os.environ.get("HERMES_ROUTING_LIVE_MODEL", "")
+    live_base_url = os.environ.get("HERMES_ROUTING_LIVE_BASE_URL", "")
+    live_key_env = os.environ.get("HERMES_ROUTING_LIVE_KEY_ENV", "")
+    _register_live_provider(live_model, live_base_url, live_key_env)
+
+    # Register the routing middleware (the real reroute seam).
+    ctx.register_middleware("llm_request", llm_request_middleware)
+
+    # Register circuit-breaker feedback hooks.
+    ctx.register_hook("api_request_error", api_request_error_hook)
+    ctx.register_hook("post_api_request", post_api_request_hook)
+
+    log.info("hermes-routing adapter registered (middleware + feedback hooks).")

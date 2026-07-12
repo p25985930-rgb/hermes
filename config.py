@@ -218,8 +218,9 @@ class RouteConfig:
                 extra=cfg.get("extra", {}),
             )
 
-        # Add OpenRouter models as virtual provider
-        if openrouter_models:
+        # Add OpenRouter models as virtual provider — but never clobber a
+        # user-configured "openrouter" entry (which may carry real pricing).
+        if openrouter_models and "openrouter" not in providers:
             providers["openrouter"] = ProviderSpec(
                 name="openrouter",
                 tier=ProviderTier.PAID,
@@ -236,9 +237,12 @@ class RouteConfig:
                 tpm_limit=200_000,
             )
 
-        # Add local provider
+        # Add local provider — but only if the user hasn't already defined a
+        # "local" provider in their config. The user's entry (which may carry
+        # real pricing for a local gateway/proxy) must win; we must not
+        # overwrite it with the zero-priced default above.
         local_cfg = self.local_cfg()
-        if local_cfg.enabled:
+        if local_cfg.enabled and "local" not in providers:
             providers["local"] = ProviderSpec(
                 name="local",
                 tier=ProviderTier.LOCAL,

@@ -41,7 +41,7 @@ CLASSIFICATION_RULES = [
     (r"\b(local|offline|private|no internet|on.device|on-device|local model|ollama)\b", Route.LOCAL, 0.8, "local_preference"),
 
     # Chat/default patterns (low confidence fallbacks)
-    (r"\b(hello|hi|hey|chat|talk|conversation)\b", Route.CHAT, 0.5, "greeting"),
+    (r"\b(hello|hi|hey|chat|talk|conversation)\b", Route.CHAT, 0.75, "greeting"),
     (r"\b(what|how|when|where|who|why)\b", Route.CHAT, 0.4, "question"),
 ]
 

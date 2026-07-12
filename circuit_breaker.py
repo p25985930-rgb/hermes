@@ -289,9 +289,39 @@ class SyncCircuitBreaker:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-        return loop.run_until_complete(coro)
+            loop = None
+        if loop is None:
+            # No running loop: safe to drive the coroutine directly.
+            new_loop = asyncio.new_event_loop()
+            try:
+                return new_loop.run_until_complete(coro)
+            finally:
+                new_loop.close()
+        # A loop is already running (e.g. we are inside the agent's async
+        # request path). We cannot call run_until_complete on it, so we run
+        # the coroutine in a dedicated worker thread with its own loop. The
+        # circuit breaker's state is in-memory + SQLite, so crossing a thread
+        # boundary here is safe.
+        import concurrent.futures
+
+        result: list[Any] = []
+        exc: list[BaseException] = []
+
+        def _worker() -> None:
+            t_loop = asyncio.new_event_loop()
+            try:
+                result.append(t_loop.run_until_complete(coro))
+            except BaseException as e:  # noqa: BLE001 - propagate to caller
+                exc.append(e)
+            finally:
+                t_loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(_worker)
+            fut.result()
+        if exc:
+            raise exc[0]
+        return result[0]
 
     def get_health(self, provider: str) -> ProviderHealth:
         return self._run(self._cb.async_get_health(provider))

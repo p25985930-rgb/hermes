@@ -1,0 +1,24 @@
+# Hermes Agent plugin manifest — Thin Adapter for hermes_routing.
+# Registered via the `hermes_agent.plugins` entry point group (see pyproject.toml).
+name: hermes-routing
+version: "1.0.0"
+description: "Policy-based routing middleware"
+# Entry function invoked by Hermes's plugin loader: register(ctx).
+# The loader import the package and calls its top-level ``register()``
+# (defined in hermes_routing/adapter.py and re-exported from __init__).
+entry_point: register
+# Hooks this adapter registers (informational; the real registration happens in
+# register(ctx) via ctx.register_hook / ctx.register_middleware).
+hooks:
+  - llm_request          # rewrite outgoing model/provider per routing decision; ALSO classifies intent (Step 4) to shift policy between code/chat/reasoning
+  - api_request_error    # feed transport failures back to the circuit breaker
+  - post_api_request     # feed successes + reconcile live token spend against budgets (Step 3)
+config:
+  # Optional path to a router.yaml. If omitted, the package falls back to
+  # router.yaml.example shipped inside the wheel.
+  config_path: ""
+  # When true, the live Hermes runtime (current model + base_url) is registered
+  # as a router provider so routing decisions + circuit-breaker feedback share
+  # one consistent provider namespace. Keep true unless you maintain a router.yaml
+  # whose providers already map 1:1 to Hermes's configured endpoints.
+  register_live_provider: true
