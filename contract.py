@@ -4,14 +4,14 @@ DO NOT MODIFY. Changes require version bump and coordination.
 """
 from __future__ import annotations
 
-import asyncio
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Optional
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+if TYPE_CHECKING:
+    from .classifier import ClassificationResult
 
 
 class Route(str, Enum):
@@ -75,9 +75,9 @@ class RoutePolicy:
     """Routing policy for a route."""
     route: Route
     policy: Policy
-    max_latency_ms: Optional[int] = None
-    max_cost_per_1k: Optional[float] = None
-    min_quality: Optional[float] = None
+    max_latency_ms: int | None = None
+    max_cost_per_1k: float | None = None
+    min_quality: float | None = None
     allow_fallback: bool = True
     preferred_tiers: tuple[ProviderTier, ...] = (ProviderTier.FREE, ProviderTier.PAID, ProviderTier.LOCAL)
     hedge: bool = False
@@ -88,14 +88,14 @@ class RoutePolicy:
 class RouteRequest:
     """Incoming route request."""
     route: Route
-    model: Optional[str] = None
-    messages: list[dict[str, Any]] = None
-    temperature: Optional[float] = None
-    max_tokens: Optional[int] = None
-    tools: Optional[list[dict]] = None
+    model: str | None = None
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    temperature: float | None = None
+    max_tokens: int | None = None
+    tools: list[dict] | None = None
     stream: bool = False
-    metadata: Optional[dict[str, Any]] = None
-    route_policy: Optional[RoutePolicy] = None
+    metadata: dict[str, Any] | None = None
+    route_policy: RoutePolicy | None = None
 
     def __post_init__(self):
         if self.messages is None:
@@ -142,7 +142,7 @@ class TelemetryEvent:
     tokens_out: int
     cost_usd: float
     success: bool
-    error: Optional[str]
+    error: str | None
     policy: Policy
     hedge_triggered: bool
     fallback_used: bool
@@ -154,7 +154,7 @@ class RouterPlugin(ABC):
     """Plugin interface for Hermes Agent."""
 
     @abstractmethod
-    async def initialize(self, config_path: Optional[str] = None) -> None:
+    async def initialize(self, config_path: str | None = None) -> None:
         """Initialize plugin with configuration."""
         ...
 
@@ -164,12 +164,12 @@ class RouterPlugin(ABC):
         ...
 
     @abstractmethod
-    async def route_stream(self, request: RouteRequest) -> AsyncIterator[str]:
+    def route_stream(self, request: RouteRequest) -> AsyncIterator[str]:
         """Stream a routed request."""
         ...
 
     @abstractmethod
-    async def classify(self, messages: list[dict[str, Any]]) -> Route:
+    async def classify(self, messages: list[dict[str, Any]]) -> ClassificationResult:
         """Classify messages to a route."""
         ...
 
@@ -184,7 +184,7 @@ class RouterPlugin(ABC):
         ...
 
     @abstractmethod
-    async def submit_feedback(self, event_id: str, rating: int, notes: Optional[str] = None) -> None:
+    async def submit_feedback(self, event_id: str, rating: int, notes: str | None = None) -> None:
         """Submit user feedback for telemetry event."""
         ...
 

@@ -8,8 +8,8 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
 
 import httpx
 
@@ -19,9 +19,9 @@ from .models import (
     ProviderHealth,
     ProviderSpec,
     StreamChoice,
+    TokenUsage,
     Usage,
 )
-from .models import TokenUsage, ErrorDetail
 
 log = logging.getLogger("hermes.routing.provider_gateway")
 

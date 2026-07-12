@@ -9,32 +9,41 @@ import logging
 import random
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, List
+from typing import Any
 
-from .contract import Policy, ProviderTier, Route, RoutePolicy, ProviderSpec, RouteRequest, RouteResponse, TelemetryEvent
+from .circuit_breaker import CircuitBreaker
+from .config import RouterConfig
+from .contract import (
+    Policy,
+    ProviderTier,
+    Route,
+)
 from .models import (
+    BudgetConfig,
     ChatCompletionRequest,
-    ChatCompletionResponse,
-    CircuitBreakerConfig,
-    HedgingConfig,
+    CircuitState,
+    Message,
     ProviderHealth,
     ProviderRuntime,
-    ProviderSpec as InternalProviderSpec,
     RoutePolicyInternal,
     RouteRequestInternal,
     RouteResponseInternal,
     TelemetryRecord,
-    TokenUsage,
-    Message,
-    StreamChoice,
-    Usage,
 )
-from .circuit_breaker import CircuitBreaker
-from .provider_gateway import ProviderGateway, ProviderCallResult, ProviderGatewayError, ProviderAPIError, ProviderTimeoutError, ProviderUnavailableError
-from .telemetry import TelemetryStore, TelemetryQuery
-from .config import RouterConfig
-from .models import BudgetConfig
+from .models import (
+    ProviderSpec as InternalProviderSpec,
+)
+from .provider_gateway import (
+    ProviderAPIError,
+    ProviderCallResult,
+    ProviderGateway,
+    ProviderGatewayError,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+)
+from .telemetry import TelemetryStore
 
 log = logging.getLogger("hermes.routing.router")
 
@@ -57,7 +66,7 @@ class RoutingContext:
     request: RouteRequestInternal
     policy: RoutePolicyInternal
     available_providers: list[InternalProviderSpec]
-    budget: 'BudgetTracker'
+    budget: BudgetTracker
     circuit_breaker: CircuitBreaker
     telemetry: TelemetryStore
 
@@ -133,8 +142,6 @@ class BudgetTracker:
     async def check_budget(self, route: str, budget_config: BudgetConfig, estimated_cost: float) -> tuple[bool, str | None]:
         """Check if estimated cost fits within budget."""
         spending = await self._load(route)
-        now = time.time()
-
         daily_spent = spending["daily"]
         monthly_spent = spending["monthly"]
 
@@ -253,9 +260,12 @@ class Router:
 
     def _calculate_retry_delay(self, attempt: int) -> float:
         """Calculate delay with exponential backoff and jitter."""
-        delay = min(self._base_retry_delay * (2 ** attempt), self._max_retry_delay)
-        jitter = delay * self._retry_jitter * random.uniform(-1, 1)
-        return max(0, delay + jitter)
+        base: float = self._base_retry_delay
+        cap: float = self._max_retry_delay
+        jitter_factor: float = self._retry_jitter
+        delay = min(base * (2 ** attempt), cap)
+        jitter = delay * jitter_factor * random.uniform(-1, 1)
+        return float(max(0, delay + jitter))
 
     async def _execute_with_retry(
         self,
@@ -593,7 +603,7 @@ class Router:
                 usage=usage,
                 latency_ms=int(result.latency_ms),
                 cost_usd=cost,
-                finish_reason=result.response.choices[0].finish_reason if result.response and result.response.choices else "stop",
+                finish_reason=(result.response.choices[0].finish_reason if result.response and result.response.choices else None) or "stop",
                 raw_response=result.response.model_dump() if result.response else {},
                 hedge_triggered=False,
                 fallback_used=fallback_used,
@@ -615,39 +625,38 @@ class Router:
 
         hedge_triggered = False
         hedge_task = None
-        hedge_cancelled = False
-        
+
         # Check if hedging is enabled for this route and globally
         hedging_enabled = policy.hedge and self.config.hedging.enabled
-        
+
         async def _execute_primary() -> RouteResponseInternal:
             """Execute primary request with fallback chain."""
             return await self._execute_with_fallback(request, policy, primary_choice)
 
-        async def _execute_hedge() -> RouteResponseInternal:
+        async def _execute_hedge() -> RouteResponseInternal | None:
             """Execute hedge request to fallback provider after threshold."""
             nonlocal hedge_triggered
-            
+
             # Wait for hedge threshold
             await asyncio.sleep(policy.hedge_threshold_ms / 1000.0)
-            
+
             # Check if primary is still running (we can't easily check this, so we rely on timing)
             # In a real implementation, we'd track the primary task
-            
+
             # Get fallback providers
             all_providers = list(self.config.providers.values())
             filtered = self._filter_providers(all_providers, policy, request)
             fallback_providers = [p for p in filtered if p.name != primary_choice.provider.name]
-            
+
             if not fallback_providers:
                 # No fallback available for hedging
                 return None
-            
+
             # Score and pick best fallback
             est_tokens_in, est_tokens_out = self._estimate_tokens(request)
             best_fallback = None
-            best_score = -1
-            
+            best_score: float = -1
+
             for p in fallback_providers:
                 can_execute, _ = await self.circuit_breaker.async_can_execute(p.name)
                 if not can_execute:
@@ -659,13 +668,13 @@ class Router:
                 if score > best_score:
                     best_score = score
                     best_fallback = p
-            
+
             if not best_fallback:
                 return None
-            
+
             hedge_triggered = True
             log.info(f"[{request_id}] Hedge triggered to {best_fallback.name}/{request.model or best_fallback.models[0]}")
-            
+
             # Execute hedge with limited attempts
             hedge_choice = ProviderChoice(
                 provider=best_fallback,
@@ -676,14 +685,14 @@ class Router:
                 reason="hedge",
                 score=best_score,
             )
-            
+
             # Execute hedge with max hedge attempts
             max_attempts = min(self.config.hedging.max_hedge_attempts, 2)
             for attempt in range(max_attempts):
                 can_execute, _ = await self.circuit_breaker.async_can_execute(hedge_choice.provider.name)
                 if not can_execute:
                     break
-                    
+
                 chat_request = self._build_chat_request(request)
                 result = await self._execute_with_retry(
                     hedge_choice.provider,
@@ -692,15 +701,15 @@ class Router:
                     f"{request_id}_hedge_{attempt}",
                     stream=request.stream,
                 )
-                
+
                 if result.error:
                     await self.circuit_breaker.async_record_failure(hedge_choice.provider.name, str(result.error))
                     if "MAX_RETRIES_EXCEEDED" in str(result.error.error_code):
                         continue
                     continue
-                
+
                 await self.circuit_breaker.async_record_success(hedge_choice.provider.name)
-                
+
                 if request.stream:
                     return RouteResponseInternal(
                         request_id=request_id,
@@ -717,25 +726,25 @@ class Router:
                         circuit_open=False,
                         success=True,
                     )
-                
+
                 content = ""
                 if result.response and result.response.choices:
                     msg = result.response.choices[0].message
                     content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
-                
+
                 usage = {
                     "prompt_tokens": result.tokens.prompt_tokens if result.tokens else 0,
                     "completion_tokens": result.tokens.completion_tokens if result.tokens else 0,
                     "total_tokens": result.tokens.total_tokens if result.tokens else 0,
                 }
-                
+
                 cost = self._estimate_cost(
                     hedge_choice.provider, hedge_choice.model,
                     usage["prompt_tokens"], usage["completion_tokens"]
                 )
-                
+
                 await self.budget.record_spending(route_name, cost)
-                
+
                 return RouteResponseInternal(
                     request_id=request_id,
                     provider=hedge_choice.provider,
@@ -744,27 +753,27 @@ class Router:
                     usage=usage,
                     latency_ms=int(result.latency_ms),
                     cost_usd=cost,
-                    finish_reason=result.response.choices[0].finish_reason if result.response and result.response.choices else "stop",
+                    finish_reason=(result.response.choices[0].finish_reason if result.response and result.response.choices else None) or "stop",
                     raw_response=result.response.model_dump() if result.response else {},
                     hedge_triggered=True,
                     fallback_used=False,
                     circuit_open=False,
                     success=True,
                 )
-            
+
             return None
 
         # Execute primary, optionally with hedging
         if hedging_enabled:
             primary_task = asyncio.create_task(_execute_primary())
             hedge_task = asyncio.create_task(_execute_hedge())
-            
+
             # Wait for first to complete
             done, pending = await asyncio.wait(
                 [primary_task, hedge_task],
                 return_when=asyncio.FIRST_COMPLETED
             )
-            
+
             # Cancel pending task
             for task in pending:
                 task.cancel()
@@ -772,7 +781,7 @@ class Router:
                     await task
                 except asyncio.CancelledError:
                     pass
-            
+
             # Get result from completed task
             for task in done:
                 try:

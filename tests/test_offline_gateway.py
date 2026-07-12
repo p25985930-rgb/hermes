@@ -19,18 +19,15 @@ import httpx
 import pytest
 
 from hermes_routing import (
-    Router,
-    ProviderGateway,
-    CircuitBreaker,
     BudgetTracker,
-    TelemetryStore,
-    create_telemetry_store,
-    RouteConfig,
+    CircuitBreaker,
+    ProviderGateway,
     Route,
+    Router,
     RouteRequestInternal,
+    create_telemetry_store,
 )
 from hermes_routing.config import RouteConfig as _RouteConfig
-
 
 # A valid OpenAI-style chat completion response with nested choices[].message.
 CANNED_RESPONSE = {
@@ -80,8 +77,6 @@ hedging: {enabled: false, default_threshold_ms: 5000, max_hedge_attempts: 1}
 
 @pytest.fixture
 async def offline_router(tmp_path):
-    import tempfile
-    import os
 
     cfg_path = tmp_path / "router.yaml"
     cfg_path.write_text(DUMMY_YAML)

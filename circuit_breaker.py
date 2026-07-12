@@ -9,9 +9,11 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .models import CircuitBreakerConfig, CircuitState, ProviderHealth
+
+T = TypeVar("T")
 
 log = logging.getLogger("hermes.routing.circuit_breaker")
 
@@ -283,7 +285,7 @@ class SyncCircuitBreaker:
         self._cb = circuit_breaker
         self._loop = None
 
-    def _run(self, coro):
+    def _run(self, coro: Any) -> Any:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -298,13 +300,13 @@ class SyncCircuitBreaker:
         return self._run(self._cb.async_can_execute(provider))
 
     def record_success(self, provider: str) -> None:
-        return self._run(self._cb.async_record_success(provider))
+        self._run(self._cb.async_record_success(provider))
 
     def record_failure(self, provider: str, error: str) -> None:
-        return self._run(self._cb.async_record_failure(provider, error))
+        self._run(self._cb.async_record_failure(provider, error))
 
     def get_state(self, provider: str) -> CircuitBreakerState:
         return self._run(self._cb.async_get_state(provider))
 
     def reset(self, provider: str) -> None:
-        return self._run(self._cb.async_reset(provider))
+        self._run(self._cb.async_reset(provider))

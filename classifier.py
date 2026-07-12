@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from .models import ClassificationConfig, Route
-from .contract import Route as ContractRoute
 
 log = logging.getLogger("hermes.routing.classifier")
 

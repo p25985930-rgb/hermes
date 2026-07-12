@@ -3,12 +3,16 @@ hermes_routing/models.py — Internal data structures for Hermes Routing Plugin.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, AsyncIterator
+from typing import Any
+
+import httpx
 
 from .contract import Policy, ProviderTier, Route
 
@@ -48,10 +52,10 @@ class ProviderHealth:
 @dataclass
 class ProviderRuntime:
     """Runtime state for a provider including circuit breaker."""
-    spec: 'ProviderSpec'
+    spec: ProviderSpec
     health: ProviderHealth
-    semaphore: 'asyncio.Semaphore' = field(default_factory=lambda: __import__('asyncio').Semaphore(10))
-    client: 'httpx.AsyncClient' | None = None
+    semaphore: asyncio.Semaphore = field(default_factory=lambda: __import__('asyncio').Semaphore(10))
+    client: httpx.AsyncClient | None = None
 
 
 @dataclass
@@ -193,7 +197,7 @@ class LocalProviderConfig:
     base_url: str = "http://localhost:11434/v1"
     api_key_env: str = "OLLAMA_API_KEY"
     default_model: str = "llama3.2"
-    models: list[str] = None
+    models: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         if self.models is None:
@@ -280,7 +284,7 @@ class ChatCompletionRequest:
                 return v.model_dump()
             return v
 
-        d = {}
+        d: dict[str, Any] = {}
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
             if exclude_none and v is None:

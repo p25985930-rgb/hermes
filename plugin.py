@@ -6,28 +6,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
+from .circuit_breaker import CircuitBreaker
+from .classifier import ClassificationResult, Classifier
+from .config import RouteConfig, get_config
 from .contract import (
-    RouterPlugin,
+    ProviderSpec,
     Route,
-    RoutePolicy,
     RouteRequest,
     RouteResponse,
-    TelemetryEvent,
-    ProviderSpec,
-    ProviderTier,
-    Policy,
+    RouterPlugin,
 )
-from .config import RouteConfig, get_config
-from .models import RouterConfig, BudgetConfig
-from .router import Router, BudgetTracker
-from .circuit_breaker import CircuitBreaker
+from .models import (
+    RoutePolicyInternal,
+    RouterConfig,
+    RouteRequestInternal,
+    RouteResponseInternal,
+)
 from .provider_gateway import ProviderGateway
+from .router import BudgetTracker, Router
 from .telemetry import TelemetryStore, create_telemetry_store
-from .classifier import Classifier
 
 log = logging.getLogger("hermes.routing.plugin")
 
@@ -101,9 +102,11 @@ class HermesRoutingPlugin(RouterPlugin):
 
         # Convert contract request to internal request
         internal_request = self._convert_request(request)
+        router = self._router
+        assert router is not None, "Router not initialized"
 
         # Execute routing
-        response = await self._router.route(internal_request)
+        response = await router.route(internal_request)
 
         # Convert internal response to contract response
         return self._convert_response(response)
@@ -114,36 +117,46 @@ class HermesRoutingPlugin(RouterPlugin):
             await self.initialize()
 
         internal_request = self._convert_request(request)
-        async for chunk in self._router.route_stream(internal_request):
+        router = self._router
+        assert router is not None, "Router not initialized"
+        async for chunk in router.route_stream(internal_request):
             yield chunk
 
-    async def classify(self, messages: list[dict[str, Any]]) -> Route:
+    async def classify(self, messages: list[dict[str, Any]]) -> ClassificationResult:
         """Classify incoming messages to a Route."""
         if not self._initialized:
             await self.initialize()
 
-        return await self._classifier.async_classify(messages)
+        classifier = self._classifier
+        assert classifier is not None, "Classifier not initialized"
+        return await classifier.async_classify(messages)
 
     async def estimate_cost(self, route: Route, model: str, tokens_in: int, tokens_out: int) -> float:
         """Estimate cost for a route/model/token combination."""
         if not self._initialized:
             await self.initialize()
 
-        return await self._router.estimate_cost(route, model, tokens_in, tokens_out)
+        router = self._router
+        assert router is not None, "Router not initialized"
+        return await router.estimate_cost(route, model, tokens_in, tokens_out)
 
     async def get_provider_health(self) -> dict[str, dict]:
         """Return health status for all configured providers."""
         if not self._initialized:
             await self.initialize()
 
-        return await self._router.get_provider_health()
+        router = self._router
+        assert router is not None, "Router not initialized"
+        return await router.get_provider_health()
 
     async def submit_feedback(self, event_id: str, rating: int, notes: str | None = None) -> None:
         """Submit user feedback for a telemetry event."""
         if not self._initialized:
             await self.initialize()
 
-        await self._router.submit_feedback(event_id, rating, notes)
+        router = self._router
+        assert router is not None, "Router not initialized"
+        await router.submit_feedback(event_id, rating, notes)
 
     async def shutdown(self) -> None:
         """Graceful shutdown: flush telemetry, close connections."""
@@ -184,14 +197,13 @@ class HermesRoutingPlugin(RouterPlugin):
 
     # ── Internal conversion methods ──────────────────────────────────────────
 
-    def _convert_request(self, request: RouteRequest) -> 'RouteRequestInternal':
+    def _convert_request(self, request: RouteRequest) -> RouteRequestInternal:
         """Convert contract RouteRequest to internal RouteRequestInternal."""
-        from .models import RouteRequestInternal, RoutePolicyInternal
-        from .contract import RoutePolicy
-
         # Get route policy
         route_name = request.route.value if hasattr(request.route, 'value') else str(request.route)
-        route_policy = self._router_config.get_route_policy(route_name)
+        router_config = self._router_config
+        assert router_config is not None, "Router config not initialized"
+        route_policy = router_config.get_route_policy(route_name)
 
         # Convert RoutePolicy to RoutePolicyInternal if provided
         policy_internal = None
@@ -220,9 +232,8 @@ class HermesRoutingPlugin(RouterPlugin):
             route_policy=policy_internal or route_policy,
         )
 
-    def _convert_response(self, response: 'RouteResponseInternal') -> RouteResponse:
+    def _convert_response(self, response: RouteResponseInternal) -> RouteResponse:
         """Convert internal RouteResponseInternal to contract RouteResponse."""
-        from .models import ProviderSpec as InternalProviderSpec
 
         # Convert internal provider spec to contract provider spec
         provider_spec = ProviderSpec(
@@ -281,7 +292,6 @@ async def shutdown_plugin() -> None:
 
 # For direct usage
 if __name__ == "__main__":
-    import sys
 
     async def main():
         plugin = await get_plugin()

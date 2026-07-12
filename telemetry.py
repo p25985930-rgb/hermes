@@ -8,13 +8,11 @@ import asyncio
 import logging
 import sqlite3
 import time
-import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
-from .models import TelemetryConfig, TelemetryRecord, Route, Policy
+from .models import Policy, Route, TelemetryConfig, TelemetryRecord
 
 log = logging.getLogger("hermes.routing.telemetry")
 
@@ -42,9 +40,9 @@ class TelemetryStats:
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     total_cost_usd: float = 0.0
-    by_provider: dict[str, dict] = None
-    by_route: dict[str, dict] = None
-    by_model: dict[str, dict] = None
+    by_provider: dict[str, dict] = field(default_factory=dict)
+    by_route: dict[str, dict] = field(default_factory=dict)
+    by_model: dict[str, dict] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.by_provider is None:
@@ -413,7 +411,7 @@ class TelemetryStore:
         deleted = await loop.run_in_executor(None, _cleanup)
         if deleted:
             log.info(f"Cleaned up {deleted} old telemetry records")
-        return deleted
+        return int(deleted)
 
     async def export(self, query: TelemetryQuery | None = None) -> list[dict]:
         """Export telemetry as list of dicts."""

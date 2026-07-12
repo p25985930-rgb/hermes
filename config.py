@@ -7,12 +7,12 @@ import logging
 import os
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from .contract import Policy, ProviderTier, Route
 from .models import (
     BudgetConfig,
     CircuitBreakerConfig,
@@ -21,11 +21,10 @@ from .models import (
     LocalProviderConfig,
     ProviderPolicyConfig,
     ProviderSpec,
-    RouterConfig,
     RoutePolicyInternal,
+    RouterConfig,
     TelemetryConfig,
 )
-from .contract import Policy, ProviderTier, Route
 
 log = logging.getLogger("hermes.routing.config")
 DEFAULT_PATH = Path(__file__).parent / "router.yaml"
@@ -81,9 +80,9 @@ class RouteConfig:
             mtime = source.stat().st_mtime
             if mtime != self._mtime or self._raw == {}:
                 try:
-                    with open(source) as f:
+                    with Path(source).open() as f:
                         self._raw = _expand(yaml.safe_load(f) or {})
-                except yaml.YAMLError as e:
+                except yaml.YAMLError:
                     # Corrupt config must not silently produce an empty/working config.
                     raise
                 self._mtime = mtime
@@ -111,11 +110,11 @@ class RouteConfig:
     # ── Accessors ─────────────────────────────────────────────────────────────
 
     def openrouter_key(self) -> str:
-        return self._c().get("openrouter_key", os.environ.get("OPENROUTER_API_KEY", ""))
+        return str(self._c().get("openrouter_key", os.environ.get("OPENROUTER_API_KEY", "")))
 
     def route(self, name: str) -> dict:
         routes = self._c().get("routes", {})
-        return routes.get(name, routes.get("chat", {}))
+        return dict(routes.get(name, routes.get("chat", {})))
 
     def route_names(self) -> list[str]:
         return list(self._c().get("routes", {}).keys())
@@ -185,10 +184,10 @@ class RouteConfig:
         )
 
     def providers_cfg(self) -> dict[str, dict]:
-        return self._c().get("providers", {})
+        return dict(self._c().get("providers", {}))
 
     def openrouter_models_cfg(self) -> dict:
-        return self._c().get("openrouter_models", {})
+        return dict(self._c().get("openrouter_models", {}))
 
     def build_router_config(self) -> RouterConfig:
         """Build complete RouterConfig from loaded YAML."""
@@ -331,6 +330,7 @@ def get_config(path: Path | None = None) -> RouteConfig:
     with _config_lock:
         if _config is None or path is not None:
             _config = RouteConfig(path or DEFAULT_PATH)
+        assert _config is not None
         return _config
 
 
@@ -340,4 +340,5 @@ def reload_config() -> RouteConfig:
     with _config_lock:
         if _config is not None:
             _config.reload()
+        assert _config is not None
         return _config

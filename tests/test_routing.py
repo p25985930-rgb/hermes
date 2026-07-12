@@ -13,31 +13,26 @@ import pytest
 plugin_dir = Path(__file__).parent.parent / "hermes_routing"
 sys.path.insert(0, str(plugin_dir))
 
-from hermes_routing import (
-    Route,
-    Policy,
-    ProviderTier,
-    CircuitState,
-    CircuitBreakerConfig,
-    HedgingConfig,
-    TelemetryConfig,
-    BudgetConfig,
-    ClassificationConfig,
-    RouterConfig,
-    ProviderSpec,
-    RoutePolicyInternal,
-    RouteRequestInternal,
-    RouteResponseInternal,
-    TelemetryRecord,
-    TelemetryQuery,
+from hermes_routing import (  # noqa: E402
+    BudgetTracker,
     CircuitBreaker,
+    CircuitBreakerConfig,
+    CircuitState,
+    Classifier,
+    HermesRoutingPlugin,
+    Policy,
     ProviderGateway,
+    ProviderSpec,
+    ProviderTier,
+    Route,
+    RoutePolicyInternal,
+    Router,
+    RouteRequestInternal,
+    TelemetryConfig,
+    TelemetryQuery,
+    TelemetryRecord,
     TelemetryStore,
     create_telemetry_store,
-    Classifier,
-    Router,
-    BudgetTracker,
-    HermesRoutingPlugin,
     get_config,
     reload_config,
 )
@@ -516,6 +511,7 @@ class TestPlugin:
 
 # Integration test
 @pytest.mark.asyncio
+@pytest.mark.network
 async def test_full_flow():
     """End-to-end integration test: startup -> invoke -> provider call -> response -> feedback -> shutdown."""
     # This test requires actual API keys and network

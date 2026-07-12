@@ -1,0 +1,106 @@
+name: CI — Quality Gate
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+# Cancel in-progress runs on the same ref so a new push supersedes an old one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Hard guarantee: this pipeline never needs the network.
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    name: Static Analysis · Tests · Distribution · Discovery
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 0. CHECKOUT ──────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # satisfies the >=3.10 floor
+          cache: pip
+
+      # ── 1. ENVIRONMENT ───────────────────────────────────────────────────
+      - name: Install package + dev & lint tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]" ruff mypy pytest build
+
+      # ── 2. STATIC ANALYSIS GATES ─────────────────────────────────────────
+      - name: Syntax regression check (compileall)
+        run: python -m compileall -q .
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type check (mypy)
+        run: mypy .
+
+      # ── 3. TEST SUITE (offline, network tests deselected) ────────────────
+      - name: Unit tests (network-dependent tests skipped)
+        run: pytest -v -m "not network"
+
+      # ── 4. DISTRIBUTION PROBE ────────────────────────────────────────────
+      - name: Build wheel
+        run: python -m build --wheel
+
+      - name: Wheel integrity — assert all 10 core modules are packaged
+        run: |
+          python - <<'PY'
+          import glob, sys, zipfile
+          wheels = glob.glob("dist/*.whl")
+          if not wheels:
+              print("ERROR: no wheel produced by `python -m build --wheel`", file=sys.stderr)
+              sys.exit(1)
+          whl = wheels[0]
+          print(f"Inspecting wheel: {whl}")
+          names = zipfile.ZipFile(whl).namelist()
+          pkg = "hermes_routing/"
+          mods = sorted(
+              n.split("/")[-1]
+              for n in names
+              if n.startswith(pkg) and n.endswith(".py") and "/" not in n[len(pkg):]
+          )
+          expected = [
+              "__init__.py", "circuit_breaker.py", "classifier.py", "config.py",
+              "contract.py", "models.py", "plugin.py", "provider_gateway.py",
+              "router.py", "telemetry.py",
+          ]
+          missing = [m for m in expected if m not in mods]
+          print("Packaged modules:", mods)
+          if missing:
+              print(f"ERROR: ghost wheel — missing core modules: {missing}", file=sys.stderr)
+              sys.exit(1)
+          if len(mods) != 10:
+              print(f"ERROR: expected exactly 10 core modules, found {len(mods)}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: all 10 core modules present in wheel.")
+          PY
+
+      # ── 5. DISCOVERY CHECK ───────────────────────────────────────────────
+      - name: Install built wheel & verify entry-point discovery
+        run: |
+          pip install --force-reinstall --no-deps dist/*.whl
+          python - <<'PY'
+          import importlib.metadata as md
+          eps = md.entry_points(group="hermes.plugins")
+          names = {ep.name for ep in eps}
+          print("Discovered hermes.plugins entry points:", sorted(names))
+          if "routing" not in names:
+              raise SystemExit("ERROR: 'routing' entry point not discovered in hermes.plugins group")
+          # Load the entry point namespace to prove it is importable.
+          ep = next(ep for ep in eps if ep.name == "routing")
+          ep.load()
+          print("OK: 'routing' entry point discovered and loads successfully.")
+          PY
