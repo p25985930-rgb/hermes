@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import httpx
 import pytest
+
 from hermes_routing import (
     BudgetTracker,
     CircuitBreaker,
     ProviderGateway,
     Route,
     Router,
-    RouteConfig as _RouteConfig,
     RouteRequestInternal,
     create_telemetry_store,
+)
+from hermes_routing import (
+    RouteConfig as _RouteConfig,
 )
 
 # A valid OpenAI-style chat completion response with nested choices[].message.
