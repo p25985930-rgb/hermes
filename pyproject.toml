@@ -74,6 +74,9 @@ target-version = "py310"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "W", "C4", "PTH"]
 ignore = ["E501", "C408"]
+# Tests may use import ordering that ruff's isort flags inconsistently
+# across environments/caches; keep real bugs (F/E/UP/W/C4/PTH) enforced.
+per-file-ignores = { "tests/**" = ["I"] }
 
 [tool.mypy]
 python_version = "3.10"

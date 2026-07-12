@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import httpx
 import pytest
-
 from hermes_routing import (
     BudgetTracker,
     CircuitBreaker,
@@ -27,9 +26,7 @@ from hermes_routing import (
     RouteRequestInternal,
     create_telemetry_store,
 )
-from hermes_routing import (
-    RouteConfig as _RouteConfig,
-)
+from hermes_routing.config import RouteConfig as _RouteConfig
 
 # A valid OpenAI-style chat completion response with nested choices[].message.
 CANNED_RESPONSE = {
