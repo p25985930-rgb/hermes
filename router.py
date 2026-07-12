@@ -245,7 +245,7 @@ class SyncBudget:
     def get_spending(self, route: str) -> dict[str, float]:
         return self._run(self._budget.get_spending(route))
 
-    def check_budget(self, route: str, budget_config: "BudgetConfig", estimated_cost: float) -> tuple[bool, str | None]:
+    def check_budget(self, route: str, budget_config: BudgetConfig, estimated_cost: float) -> tuple[bool, str | None]:
         return self._run(self._budget.check_budget(route, budget_config, estimated_cost))
 
 
@@ -264,8 +264,8 @@ class Router:
         config: RouterConfig,
         gateway: ProviderGateway,
         circuit_breaker: CircuitBreaker,
-        telemetry: TelemetryStore,
         budget: BudgetTracker,
+        telemetry: TelemetryStore | None = None,
     ):
         self.config = config
         self.gateway = gateway
@@ -684,6 +684,10 @@ class Router:
 
     async def route(self, request: RouteRequestInternal) -> RouteResponseInternal:
         """Execute a routed request with full policy, hedging, fallback."""
+        # Telemetry is attached by HermesRoutingPlugin.initialize() before any
+        # async route() call; the sync decision oracle (decide()) is the only
+        # path that tolerates a None telemetry.
+        assert self.telemetry is not None, "telemetry must be set before async route()"
         start_time = time.time()
         request_id = request.request_id
 
@@ -897,15 +901,15 @@ class Router:
 
     def decide(
         self,
-        route: "Route",
+        route: Route,
         model: str | None = None,
         messages: list[dict[str, Any]] | None = None,
         tools: list[dict] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = False,
-    ) -> "Decision":
-        """Synchronous decision oracle — pick a provider/model WITHOUT executing.
+    ) -> Decision:
+        """Synchronous decision oracle
 
         Unlike ``route()`` (which performs the HTTP call itself via
         ProviderGateway), ``decide()`` only consults policy scoring, the
@@ -948,11 +952,8 @@ class Router:
             score=choice.score,
         )
 
-    def _select_provider_sync(self, request: "RouteRequestInternal") -> "ProviderChoice":
+    def _select_provider_sync(self, request: RouteRequestInternal) -> ProviderChoice:
         """Synchronous variant of ``_select_provider`` (no network calls)."""
-        from .contract import Policy as _Policy
-        from .models import RoutePolicyInternal as _PolicyInternal
-
         route_name = request.route.value if hasattr(request.route, "value") else str(request.route)
         policy = request.route_policy or self.config.get_route_policy(route_name)
         available = list(self.config.providers.values())
@@ -1050,4 +1051,5 @@ class Router:
 
     async def submit_feedback(self, event_id: str, rating: int, notes: str | None = None) -> None:
         """Submit user feedback for a telemetry event."""
+        assert self.telemetry is not None, "telemetry must be set before submit_feedback()"
         await self.telemetry.submit_feedback(event_id, rating, notes)

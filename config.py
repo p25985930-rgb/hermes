@@ -27,7 +27,49 @@ from .models import (
 )
 
 log = logging.getLogger("hermes.routing.config")
-DEFAULT_PATH = Path(__file__).parent / "router.yaml"
+
+
+def _resolve_default_path() -> Path:
+    """Resolve the default router.yaml location robustly.
+
+    Primary resolution is the flat layout: the file sitting next to this
+    module (``<pkg>/router.yaml``) when running from source. That also matches
+    the installed-wheel case where only ``router.yaml.example`` ships as
+    package data (the loader then falls back to the example — see
+    ``RouteConfig._load``).
+
+    If the package is imported from a *non-flat* layout (e.g. a nested
+    namespace, a bundled submodule, or a frozen/one-file build where ``__file__``
+    does not sit directly above ``router.yaml``), we walk **up** the directory
+    tree from this module to the filesystem root and pick the nearest ancestor
+    that actually contains ``router.yaml`` (preferred) or ``router.yaml.example``
+    (fallback). This guarantees ``DEFAULT_PATH`` always points at a real config
+    file when one exists anywhere in the import path, instead of silently
+    resolving to a path whose parent is unrelated to the data file.
+    """
+    here = Path(__file__).resolve().parent
+    # 1) Flat layout: data file next to this module.
+    flat = here / "router.yaml"
+    if flat.exists():
+        return flat
+    flat_example = here / "router.yaml.example"
+    if flat_example.exists():
+        return flat_example
+    # 2) Non-flat layout: search upward for the nearest enclosing config.
+    for candidate_dir in [here, *here.parents]:
+        direct = candidate_dir / "router.yaml"
+        if direct.exists():
+            return direct
+    for candidate_dir in [here, *here.parents]:
+        example = candidate_dir / "router.yaml.example"
+        if example.exists():
+            return example
+    # 3) Nothing found: keep the flat default so the loader can emit its
+    #    graceful empty-config warning rather than a raw FileNotFoundError.
+    return flat
+
+
+DEFAULT_PATH = _resolve_default_path()
 EXAMPLE_PATH = Path(__file__).parent / "router.yaml.example"
 _ENV_RE = re.compile(r"\$\{([^}]+)\}")
 

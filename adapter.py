@@ -26,6 +26,8 @@ import logging
 import os
 from typing import Any
 
+from .router import Router
+
 log = logging.getLogger("hermes.routing.adapter")
 
 # Lazily imported so importing this module never fails if the library is
@@ -118,12 +120,32 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     ``api_key`` accordingly, recording which provider we chose so the feedback
     hooks can report the outcome under the same key.
     """
-    request = kwargs.get("request")
-    if not isinstance(request, dict):
-        return None
+    # ── DEFENSIVE SAFETY GATE: STREAMING BYPASS ──────────────────────────
+    # If this is a streaming request or targets an OmniRoute alias, bypass
+    # all mutations to preserve the SSE connection. This fixes the
+    # "Provider returned an empty stream with no finish_reason" error.
+    # ──────────────────────────────────────────────────────────────────────
+    request_raw = kwargs.get("request")
+    if not isinstance(request_raw, dict):
+        return {"request": request_raw} if request_raw is None else {"request": request_raw}
+
+    # Check streaming flags FIRST - before any deep copies or mutations
+    streaming = bool(kwargs.get("stream", False) or request_raw.get("stream", False))
+    model_raw = str(request_raw.get("model", "")).lower()
+    auto_model = "auto" in model_raw
+
+    if streaming or auto_model:
+        log.debug(
+            "[OmniRoute Link] Streaming or auto-model target detected. "
+            f"streaming={streaming}, auto_model={auto_model}, model={model_raw}"
+        )
+        return {"request": request_raw}
+
+    import copy
+    request = copy.deepcopy(request_raw)
+    request["_routed_by_plugin"] = True
 
     model = kwargs.get("model") or request.get("model")
-    base_url = kwargs.get("base_url") or ""
     messages = kwargs.get("messages") or request.get("messages") or []
     tools = kwargs.get("tools")
     stream = bool(kwargs.get("stream", False))
@@ -184,14 +206,27 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         f"Routing -> provider={decision.provider} model={decision.model} "
         f"base_url={decision.base_url} (reason: {decision.reason})"
     )
+    request.pop("_routed_by_plugin", None)
     return {"request": request}
+
+
+def _require_router() -> Router:
+    """Return the active ``Router``, asserting the plugin was initialized by
+    ``_get_plugin()`` (called once in ``register()``).
+
+    These hooks only ever run after registration, so ``_plugin`` and
+    ``_plugin._router`` are guaranteed non-None here. This function narrows the
+    type for mypy so we don't scatter ``# type: ignore`` across every hook.
+    """
+    assert _plugin is not None and _plugin._router is not None, "router used before register()"
+    return _plugin._router
 
 
 def _log_cb_state(provider: str, label: str) -> None:
     """Emit a clean final circuit-breaker state line for verification sweeps."""
     try:
-        h = _plugin._router._sync_cb.get_health(provider)
-        st = _plugin._router._sync_cb.get_state(provider)
+        h = _require_router()._sync_cb.get_health(provider)
+        st = _require_router()._sync_cb.get_state(provider)
         log.info(
             f"[circuit_breaker.db] {label} provider={provider} "
             f"state={st.state.value} consecutive_failures={h.consecutive_failures} "
@@ -257,7 +292,7 @@ def _reconcile_budget(route: str, provider: str, kwargs: dict) -> None:
         return
 
     try:
-        router = _plugin._router
+        router = _require_router()
         # Determine the provider spec to price against. The classified route's
         # providers may include the live pass-through (pricing 0.0); in that
         # case we still record *a* cost so the balance is non-zero for
@@ -288,12 +323,12 @@ def api_request_error_hook(**kwargs: Any) -> None:
     error = kwargs.get("error") or {}
     reason = error.get("message") if isinstance(error, dict) else str(error)
     try:
-        _plugin._router.circuit_breaker.async_record_failure  # noqa: B018 (existence check)
+        _require_router().circuit_breaker.async_record_failure  # noqa: B018 (existence check)
     except Exception:
         pass
     # Record synchronously via the SyncCircuitBreaker wrapper.
     try:
-        _plugin._router._sync_cb.record_failure(provider, reason or "api_request_error")
+        _require_router()._sync_cb.record_failure(provider, reason or "api_request_error")
         log.info(f"Circuit breaker: recorded FAILURE for {provider}")
         _log_cb_state(provider, "AFTER FAILURE")
     except Exception as exc:
@@ -305,7 +340,7 @@ def post_api_request_hook(**kwargs: Any) -> None:
     live spending balance from the response's token usage metadata (Step 3)."""
     provider, route = _consume_decision(**kwargs)
     try:
-        _plugin._router._sync_cb.record_success(provider)
+        _require_router()._sync_cb.record_success(provider)
         log.info(f"Circuit breaker: recorded SUCCESS for {provider}")
         _log_cb_state(provider, "AFTER SUCCESS")
     except Exception as exc:
@@ -325,7 +360,7 @@ def register(ctx) -> None:
     # Initialize the routing engine (so the first request doesn't pay the cost
     # and so we can register the live provider before any decision).
     config_path = os.environ.get("HERMES_ROUTING_CONFIG")
-    plugin = _get_plugin(config_path)
+    _get_plugin(config_path)
 
     # Register the live Hermes runtime as a router provider so decisions and
     # feedback share one namespace. Best-effort: reads from env if present.

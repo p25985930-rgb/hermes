@@ -15,7 +15,7 @@ plugin_dir = Path(__file__).parent.parent / "hermes_routing"
 sys.path.insert(0, str(plugin_dir))
 
 from hermes_routing import adapter  # noqa: E402
-from hermes_routing.config import RouteConfig, get_config  # noqa: E402
+from hermes_routing.config import RouteConfig  # noqa: E402
 
 _YAML = """\
 providers:
