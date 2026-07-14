@@ -59,7 +59,14 @@ from .provider_gateway import (
 )
 from .router import BudgetTracker, Router, RoutingContext
 from .router import ProviderChoice as RouterProviderChoice
-from .telemetry import TelemetryQuery, TelemetryStats, TelemetryStore, create_telemetry_store
+from .telemetry import (
+    TelemetryQuery,
+    TelemetryStats,
+    TelemetryStore,
+    SyncTelemetry,
+    get_telemetry_metrics,
+    create_telemetry_store,
+)
 
 __version__ = "1.1.0"
 

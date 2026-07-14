@@ -28,6 +28,7 @@ import time
 from typing import Any
 
 from .router import Router
+from .telemetry import SyncTelemetry, get_telemetry_metrics
 
 log = logging.getLogger("hermes.routing.adapter")
 
@@ -57,6 +58,13 @@ _DECISION_MAX_ENTRIES = 4096      # hard upper bound on map size (no unbounded g
 # Id-bearing requests (the normal Hermes runtime) NEVER read or write this
 # (PHASE 3.1, Issue 2), so they cannot clobber one another through it.
 _last_decision: dict | None = None
+# Synchronous telemetry facade (PHASE 5). Lazily bound to the same SQLite
+# ``telemetry.db`` the async TelemetryStore/router use, so adapter feedback
+# hooks can record latency / tokens / failures / hedge-wins on the sync path.
+_sync_telemetry: SyncTelemetry | None = None
+# Per-request decision timestamp (monotonic) used to compute request latency
+# for telemetry (PHASE 5). Set in the middleware at the request boundary.
+_last_request_ts: float = 0.0
 
 
 def _reap_decisions(now: float | None = None) -> None:
@@ -183,6 +191,11 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     request_raw = kwargs.get("request")
     if not isinstance(request_raw, dict):
         return {"request": request_raw} if request_raw is None else {"request": request_raw}
+
+    # PHASE 5: mark the request boundary for latency telemetry. The feedback
+    # hooks measure elapsed time from here to the outcome hook.
+    global _last_request_ts
+    _last_request_ts = time.monotonic()
 
     # ── PATH Y: explicit user-pin override guard ──────────────────────────
     # When the request carries an explicit user-pinned model signal
@@ -463,6 +476,29 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     return {"request": request}
 
 
+def _require_telemetry() -> SyncTelemetry:
+    """Return the bound synchronous telemetry facade, initializing it once.
+
+    Uses the router's configured telemetry db_path (from ``router.yaml``) so the
+    sync adapter hooks and the async ``TelemetryStore`` (used by
+    ``router.route()``) write to the *same* SQLite table and aggregate together.
+    If the plugin is not yet initialized, falls back to the default
+    ``telemetry.db`` working-directory path used by the store's config.
+    """
+    global _sync_telemetry
+    if _sync_telemetry is None:
+        db_path = "telemetry.db"
+        try:
+            cfg = _require_router().config
+            tel = getattr(cfg, "telemetry", None)
+            if tel is not None and getattr(tel, "db_path", None):
+                db_path = tel.db_path
+        except Exception:
+            pass
+        _sync_telemetry = SyncTelemetry(db_path)
+    return _sync_telemetry
+
+
 def _require_router() -> Router:
     """Return the active ``Router``, asserting the plugin was initialized by
     ``_get_plugin()`` (called once in ``register()``).
@@ -531,6 +567,29 @@ def _consume_decision(**kwargs: Any) -> tuple[str, str]:
     return provider, route
 
 
+def _decision_latency_ms(kwargs: dict) -> int:
+    """Elapsed milliseconds from the request boundary to the feedback hook.
+
+    Uses the per-request monotonic timestamp stashed by the middleware
+    (``_decision_times`` for id-bearing requests, or ``_last_request_ts`` for
+    the id-less/legacy mirror path). Returns 0 when no start was recorded
+    (e.g. a hook fired without a prior middleware pass).
+    """
+    try:
+        correlation_id = (
+            kwargs.get("api_request_id") or kwargs.get("task_id") or kwargs.get("turn_id")
+        )
+        if correlation_id:
+            ts = _decision_times.get(str(correlation_id))
+            if ts is not None:
+                return int((time.monotonic() - ts) * 1000)
+        if _last_request_ts > 0:
+            return int((time.monotonic() - _last_request_ts) * 1000)
+    except Exception:
+        pass
+    return 0
+
+
 def _safe_token_int(value: Any) -> int:
     """Coerce a token count from the usage dict into a non-negative int."""
     if value is None:
@@ -594,10 +653,16 @@ def _reconcile_budget(route: str, provider: str, kwargs: dict) -> None:
 
 
 def api_request_error_hook(**kwargs: Any) -> None:
-    """Record a transport/API failure against the circuit breaker."""
-    provider, _route = _consume_decision(**kwargs)
+    """Record a transport/API failure against the circuit breaker AND telemetry.
+
+    PHASE 5: latency (time from the routing decision to this error hook) and
+    the failure reason are captured into the synchronous telemetry store.
+    """
+    provider, route = _consume_decision(**kwargs)
     error = kwargs.get("error") or {}
     reason = error.get("message") if isinstance(error, dict) else str(error)
+    # Latency from when the decision was stashed (the request boundary).
+    latency_ms = _decision_latency_ms(kwargs)
     try:
         _require_router().circuit_breaker.async_record_failure  # noqa: B018 (existence check)
     except Exception:
@@ -609,12 +674,33 @@ def api_request_error_hook(**kwargs: Any) -> None:
         _log_cb_state(provider, "AFTER FAILURE")
     except Exception as exc:
         log.warning(f"Failed to record circuit-breaker failure: {exc}")
+    # PHASE 5: persist failure telemetry (latency + reason) — never breaks path.
+    try:
+        _require_telemetry().record_failure(
+            provider=provider,
+            model=str(kwargs.get("model") or ""),
+            route=route,
+            latency_ms=latency_ms,
+            error=reason or "api_request_error",
+        )
+    except Exception as exc:
+        log.warning(f"Failed to record telemetry failure: {exc}")
 
 
 def post_api_request_hook(**kwargs: Any) -> None:
-    """Record a successful call against the circuit breaker AND reconcile the
-    live spending balance from the response's token usage metadata (Step 3)."""
+    """Record a successful call against the circuit breaker, reconcile the
+    live spending balance from the response's token usage (Step 3), AND
+    persist telemetry (PHASE 5: latency, token usage, hedge wins).
+
+    Hedge wins are recorded here only when the sync adapter path itself was the
+    winning leg of a race. On the synchronous Hermes adapter path a single
+    provider is selected per request, so ``hedge_triggered`` is False; hedge
+    races that win are recorded by the async ``router.route()`` path into the
+    same telemetry table, so the aggregated ``hedge.win_rate`` in
+    ``get_telemetry_metrics()`` reflects BOTH paths correctly.
+    """
     provider, route = _consume_decision(**kwargs)
+    latency_ms = _decision_latency_ms(kwargs)
     try:
         _require_router()._sync_cb.record_success(provider)
         log.info(f"Circuit breaker: recorded SUCCESS for {provider}")
@@ -623,6 +709,42 @@ def post_api_request_hook(**kwargs: Any) -> None:
         log.warning(f"Failed to record circuit-breaker success: {exc}")
     # Step 3: decrement live spending balances from real token usage.
     _reconcile_budget(route, provider, kwargs)
+
+    # PHASE 5: persist success telemetry (latency + token usage + cost).
+    try:
+        usage = kwargs.get("usage") or {}
+        prompt_tokens = _safe_token_int(
+            usage.get("prompt_tokens") or usage.get("input_tokens")
+        )
+        completion_tokens = _safe_token_int(
+            usage.get("completion_tokens") or usage.get("output_tokens")
+        )
+        cost_usd = 0.0
+        if prompt_tokens or completion_tokens:
+            try:
+                router = _require_router()
+                providers = router.config.providers
+                spec = providers.get(provider) or next(iter(providers.values()), None)
+                if spec is not None:
+                    cost_usd = router._estimate_cost(
+                        spec,
+                        kwargs.get("model") or spec.models[0],
+                        prompt_tokens,
+                        completion_tokens,
+                    )
+            except Exception:
+                cost_usd = 0.0
+        _require_telemetry().record_success(
+            provider=provider,
+            model=str(kwargs.get("model") or ""),
+            route=route,
+            latency_ms=latency_ms,
+            tokens_in=prompt_tokens,
+            tokens_out=completion_tokens,
+            cost_usd=cost_usd,
+        )
+    except Exception as exc:
+        log.warning(f"Failed to record telemetry success: {exc}")
 
 
 # ── Plugin entry point ──────────────────────────────────────────────────────

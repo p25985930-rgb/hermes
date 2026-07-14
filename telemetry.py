@@ -5,9 +5,13 @@ WAL mode for concurrent access, retention policies, feedback support.
 from __future__ import annotations
 
 import asyncio
+import collections
+import json
 import logging
 import sqlite3
+import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -442,6 +446,319 @@ class TelemetryStore:
             }
             for r in records
         ]
+
+
+# ── Synchronous facade (for non-async callers) ──────────────────────────────
+class SyncTelemetry:
+    """Synchronous facade over :class:`TelemetryStore`.
+
+    Mirrors :class:`SyncCircuitBreaker` / :class:`SyncBudget`: the plugin
+    adapter's feedback hooks (``api_request_error`` / ``post_api_request``) run
+    inside a synchronous middleware callback and must never perform async I/O,
+    so this class writes telemetry rows straight to the same SQLite ``telemetry``
+    table the async store uses — aggregations therefore reflect BOTH the async
+    ``router.route()`` path (latency + hedge wins) and the sync adapter hooks
+    (failures, token usage, success attribution) in one place.
+
+    The schema is identical to the one created by ``TelemetryStore._init_db`` so
+    the two writers share state safely (SQLite WAL + busy_timeout handle
+    concurrent access; telemetry writes are best-effort and never raise into the
+    request path).
+    """
+
+    def __init__(self, db_path: str = "telemetry.db"):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _init_db(self) -> None:
+        from pathlib import Path as _P
+
+        _P(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry (
+                    id TEXT PRIMARY KEY,
+                    timestamp REAL NOT NULL,
+                    route TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    latency_ms INTEGER NOT NULL,
+                    tokens_in INTEGER NOT NULL,
+                    tokens_out INTEGER NOT NULL,
+                    cost_usd REAL NOT NULL,
+                    success INTEGER NOT NULL,
+                    error TEXT,
+                    policy TEXT NOT NULL,
+                    hedge_triggered INTEGER NOT NULL,
+                    fallback_used INTEGER NOT NULL,
+                    circuit_open INTEGER NOT NULL,
+                    metadata TEXT,
+                    feedback_rating INTEGER,
+                    feedback_notes TEXT,
+                    created_at REAL NOT NULL
+                )
+            """
+            )
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ── Synchronous recorders (used by the adapter hooks) ──────────────────
+    def record_success(
+        self,
+        *,
+        provider: str,
+        model: str = "",
+        route: str = "chat",
+        policy: str = "balanced",
+        latency_ms: int = 0,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        cost_usd: float = 0.0,
+        hedge_triggered: bool = False,
+        fallback_used: bool = False,
+        circuit_open: bool = False,
+        metadata: dict | None = None,
+    ) -> None:
+        self._insert(
+            provider=provider,
+            model=model,
+            route=route,
+            policy=policy,
+            latency_ms=latency_ms,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost_usd=cost_usd,
+            success=True,
+            error=None,
+            hedge_triggered=hedge_triggered,
+            fallback_used=fallback_used,
+            circuit_open=circuit_open,
+            metadata=metadata,
+        )
+
+    def record_failure(
+        self,
+        *,
+        provider: str,
+        model: str = "",
+        route: str = "chat",
+        policy: str = "balanced",
+        latency_ms: int = 0,
+        error: str | None = None,
+        metadata: dict | None = None,
+    ) -> None:
+        self._insert(
+            provider=provider,
+            model=model,
+            route=route,
+            policy=policy,
+            latency_ms=latency_ms,
+            tokens_in=0,
+            tokens_out=0,
+            cost_usd=0.0,
+            success=False,
+            error=error,
+            hedge_triggered=False,
+            fallback_used=False,
+            circuit_open=False,
+            metadata=metadata,
+        )
+
+    def _insert(
+        self,
+        *,
+        provider: str,
+        model: str,
+        route: str,
+        policy: str,
+        latency_ms: int,
+        tokens_in: int,
+        tokens_out: int,
+        cost_usd: float,
+        success: bool,
+        error: str | None,
+        hedge_triggered: bool,
+        fallback_used: bool,
+        circuit_open: bool,
+        metadata: dict | None,
+    ) -> None:
+        try:
+            with self._lock:
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO telemetry (
+                            id, timestamp, route, provider, model, latency_ms,
+                            tokens_in, tokens_out, cost_usd, success, error,
+                            policy, hedge_triggered, fallback_used, circuit_open,
+                            metadata, feedback_rating, feedback_notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid.uuid4()),
+                            time.time(),
+                            route,
+                            provider,
+                            model,
+                            int(latency_ms),
+                            int(tokens_in),
+                            int(tokens_out),
+                            float(cost_usd),
+                            1 if success else 0,
+                            error,
+                            policy,
+                            1 if hedge_triggered else 0,
+                            1 if fallback_used else 0,
+                            1 if circuit_open else 0,
+                            json.dumps(metadata) if metadata else None,
+                            None,
+                            None,
+                            time.time(),
+                        ),
+                    )
+        except Exception as exc:  # telemetry must NEVER break the request path
+            log.warning(f"SyncTelemetry write failed: {exc}")
+
+
+def get_telemetry_metrics(db_path: str = "telemetry.db") -> dict:
+    """Aggregate telemetry into a single consolidated metrics dict.
+
+    Reads directly from the SQLite ``telemetry`` table (the same table written
+    by both the async :class:`TelemetryStore` and the synchronous
+    :class:`SyncTelemetry` facade) and returns latency, token, failure, and
+    hedge-win aggregates. Purely synchronous so it can be called from any
+    context (CLI, eval sweep, test) without an event loop.
+
+    Returns a dict with these top-level keys:
+      * total_requests, successful_requests, failed_requests
+      * avg_latency_ms, p95_latency_ms
+      * total_tokens_in, total_tokens_out, total_cost_usd
+      * hedge (wins, attempts, win_rate)
+      * by_provider (per-provider requests/latency/cost/tokens)
+      * by_route (per-route requests/latency/cost)
+    """
+    sync = SyncTelemetry(db_path)
+    try:
+        with sync._lock:
+            with sync._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total,
+                        SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS successful,
+                        SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS failed,
+                        AVG(latency_ms) AS avg_latency,
+                        SUM(tokens_in) AS total_tokens_in,
+                        SUM(tokens_out) AS total_tokens_out,
+                        SUM(cost_usd) AS total_cost,
+                        SUM(CASE WHEN hedge_triggered = 1 THEN 1 ELSE 0 END) AS hedge_wins
+                    FROM telemetry
+                    """
+                ).fetchone()
+
+                latencies = [r[0] for r in conn.execute(
+                    "SELECT latency_ms FROM telemetry ORDER BY latency_ms"
+                ).fetchall()]
+                p95_latency = _percentile(latencies, 95) if latencies else 0.0
+
+                by_provider_rows = conn.execute(
+                    """
+                    SELECT provider, COUNT(*) AS cnt,
+                           AVG(latency_ms) AS avg_lat,
+                           SUM(cost_usd) AS cost,
+                           SUM(tokens_in) AS tin,
+                           SUM(tokens_out) AS tout
+                    FROM telemetry GROUP BY provider
+                    """
+                ).fetchall()
+                by_route_rows = conn.execute(
+                    """
+                    SELECT route, COUNT(*) AS cnt,
+                           AVG(latency_ms) AS avg_lat,
+                           SUM(cost_usd) AS cost
+                    FROM telemetry GROUP BY route
+                    """
+                ).fetchall()
+
+        metrics = {
+            "total_requests": row["total"] or 0,
+            "successful_requests": row["successful"] or 0,
+            "failed_requests": row["failed"] or 0,
+            "avg_latency_ms": round(row["avg_latency"] or 0.0, 3),
+            "p95_latency_ms": p95_latency,
+            "total_tokens_in": row["total_tokens_in"] or 0,
+            "total_tokens_out": row["total_tokens_out"] or 0,
+            "total_cost_usd": round(row["total_cost"] or 0.0, 6),
+            "hedge": {
+                "wins": row["hedge_wins"] or 0,
+                "attempts": row["total"] or 0,
+                "win_rate": (
+                    round((row["hedge_wins"] or 0) / (row["total"] or 1), 4)
+                    if (row["total"] or 0) > 0
+                    else 0.0
+                ),
+            },
+            "by_provider": {
+                r["provider"]: {
+                    "requests": r["cnt"],
+                    "avg_latency_ms": round(r["avg_lat"] or 0.0, 3),
+                    "cost_usd": round(r["cost"] or 0.0, 6),
+                    "tokens_in": r["tin"] or 0,
+                    "tokens_out": r["tout"] or 0,
+                }
+                for r in by_provider_rows
+            },
+            "by_route": {
+                r["route"]: {
+                    "requests": r["cnt"],
+                    "avg_latency_ms": round(r["avg_lat"] or 0.0, 3),
+                    "cost_usd": round(r["cost"] or 0.0, 6),
+                }
+                for r in by_route_rows
+            },
+        }
+        return metrics
+    except Exception as exc:
+        log.warning(f"get_telemetry_metrics failed: {exc}")
+        return {
+            "total_requests": 0,
+            "successful_requests": 0,
+            "failed_requests": 0,
+            "avg_latency_ms": 0.0,
+            "p95_latency_ms": 0.0,
+            "total_tokens_in": 0,
+            "total_tokens_out": 0,
+            "total_cost_usd": 0.0,
+            "hedge": {"wins": 0, "attempts": 0, "win_rate": 0.0},
+            "by_provider": {},
+            "by_route": {},
+        }
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    """Nearest-rank percentile (values must be pre-sorted ascending)."""
+    if not values:
+        return 0.0
+    import math
+
+    rank = max(0, min(len(values) - 1, int(math.ceil((pct / 100.0) * len(values))) - 1))
+    return float(values[rank])
 
 
 # Convenience function
