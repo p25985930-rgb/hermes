@@ -704,7 +704,18 @@ class Router:
 
         async def _execute_primary() -> RouteResponseInternal:
             """Execute primary request with fallback chain."""
-            return await self._execute_with_fallback(request, policy, primary_choice)
+            try:
+                return await self._execute_with_fallback(request, policy, primary_choice)
+            finally:
+                # V2.1: signal completion so the hedge logic can avoid firing a
+                # redundant parallel call once the primary has already returned
+                # (replaces the previous timing-guess TODO).
+                primary_done.set()
+
+        # Completion signal for the primary task (V2.1). Lets the hedge check
+        # whether the primary already finished instead of relying purely on the
+        # hedge-threshold sleep to decide if a hedge is still worthwhile.
+        primary_done = asyncio.Event()
 
         async def _execute_hedge() -> RouteResponseInternal | None:
             """Execute hedge request to fallback provider after threshold."""
@@ -713,8 +724,13 @@ class Router:
             # Wait for hedge threshold
             await asyncio.sleep(policy.hedge_threshold_ms / 1000.0)
 
-            # Check if primary is still running (we can't easily check this, so we rely on timing)
-            # In a real implementation, we'd track the primary task
+            # V2.1 (replaces the timing-guess TODO): check the actual primary
+            # completion signal instead of guessing. If the primary already
+            # finished successfully, a hedge is unnecessary — skip it to avoid a
+            # redundant, billable parallel call.
+            if primary_done.is_set():
+                log.info(f"[{request_id}] Hedge skipped: primary already completed.")
+                return None
 
             # Get fallback providers
             all_providers = list(self.config.providers.values())

@@ -172,6 +172,9 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     ``api_key`` accordingly, recording which provider we chose so the feedback
     hooks can report the outcome under the same key.
     """
+    # _last_decision is the id-less backward-compat mirror; declared once here
+    # so assignments in any branch are consistently module-global.
+    global _last_decision
     # ── DEFENSIVE SAFETY GATE: STREAMING BYPASS ──────────────────────────
     # If this is a streaming request or targets an OmniRoute alias, bypass
     # all mutations to preserve the SSE connection. This fixes the
@@ -197,16 +200,75 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         )
         return {"request": request_raw}
 
-    # Check streaming flags FIRST - before any deep copies or mutations
+    # Check streaming FIRST - before any deep copies or mutations.
+    # NOTE (V2.1): streaming no longer bypasses routing/breaker checks. It only
+    # skips the per-call *model rewrite* (preserving the SSE connection), but we
+    # still consult the circuit breaker and stash a decision so the feedback
+    # hooks keep the resilience layer in sync on the live OmniRoute path.
     streaming = bool(kwargs.get("stream", False) or request_raw.get("stream", False))
     model_raw = str(request_raw.get("model", "")).lower()
     auto_model = "auto" in model_raw
 
-    if streaming or auto_model:
-        log.debug(
-            "[OmniRoute Link] Streaming or auto-model target detected. "
-            f"streaming={streaming}, auto_model={auto_model}, model={model_raw}"
-        )
+    if auto_model and not streaming:
+        # V2.1: do NOT bypass routing for "auto". Resolve it to a concrete
+        # model via the decision oracle first, then apply routing + resilience
+        # like any other request. We just need an effective model to route on.
+        try:
+            _plugin_auto = _get_plugin()
+            _auto_decision = _plugin_auto._router.decide(
+                route="chat",
+                model=str(request_raw.get("model", "")) or None,
+                messages=kwargs.get("messages") or request_raw.get("messages") or [],
+                tools=kwargs.get("tools"),
+                stream=streaming,
+            )
+            if _auto_decision and _auto_decision.model:
+                # Rewrite the request's model to the resolved concrete model so
+                # downstream routing + breaker checks operate on a real target.
+                import copy as _copy
+                request_raw = _copy.deepcopy(request_raw)
+                request_raw["model"] = _auto_decision.model
+                model_raw = _auto_decision.model.lower()
+                auto_model = "auto" in model_raw
+        except Exception as exc:
+            log.warning(f"[auto] failed to resolve model ({exc}); proceeding with raw model.")
+        # Fall through to the normal routing path below (auto_model may now be
+        # False if the oracle returned a concrete model).
+
+    if streaming:
+        # Streaming: skip the model rewrite but still consult the circuit
+        # breaker for the chosen provider and stash the decision so feedback
+        # hooks stay synchronized. This closes the live-path gap where the
+        # resilience layer was previously skipped for streaming.
+        _provider_for_stream = (request_raw.get("model") or kwargs.get("model") or _live_provider_key)
+        try:
+            _cb_allow, _cb_reason = _require_router()._sync_cb.can_execute(_live_provider_key)
+            if not _cb_allow:
+                log.warning(
+                    f"[stream] circuit breaker OPEN for '{_live_provider_key}' "
+                    f"({_cb_reason}); streaming still proceeds (no rewrite) but "
+                    "resilience gate would have blocked a rewrite."
+                )
+            else:
+                log.debug(f"[stream] circuit breaker CLOSED for '{_live_provider_key}'.")
+        except Exception as exc:
+            log.warning(f"[stream] breaker consult failed ({exc}); proceeding.")
+        # Stash a minimal decision so feedback hooks attribute correctly.
+        _decision_dict_stream = {
+            "provider": _live_provider_key,
+            "model": request_raw.get("model"),
+            "base_url": request_raw.get("base_url", ""),
+            "route": "chat",
+            "capability": None,
+        }
+        _cid_stream = (kwargs.get("api_request_id") or kwargs.get("task_id") or kwargs.get("turn_id"))
+        if _cid_stream:
+            _decisions[str(_cid_stream)] = _decision_dict_stream
+            _decision_times[str(_cid_stream)] = time.monotonic()
+            _reap_decisions()
+        else:
+            global _last_decision
+            _last_decision = _decision_dict_stream
         return {"request": request_raw}
 
     import copy
@@ -288,6 +350,60 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
             log.warning(f"Routing decision failed ({exc}); passing request through unchanged.")
             return None
 
+        # ── V2.1: consult the CircuitBreaker BEFORE accepting the provider decision
+        # (live-path resilience gate). If the breaker is OPEN for the chosen
+        # provider, fall back to an alternative provider; if none is available,
+        # skip the rewrite and pass the request through unchanged (the live
+        # endpoint remains authoritative) while still logging the blocked gate.
+        try:
+            _cb_allow, _cb_reason = _require_router()._sync_cb.can_execute(decision.provider)
+            if not _cb_allow:
+                log.warning(
+                    f"[breaker] circuit OPEN for provider '{decision.provider}' "
+                    f"({_cb_reason}); attempting alternative provider."
+                )
+                _alt = None
+                try:
+                    _alt = _get_plugin()._router.decide(
+                        route=route,
+                        model=model,
+                        messages=messages,
+                        tools=tools,
+                        stream=stream,
+                        route_policy=None,
+                    )
+                except Exception:
+                    _alt = None
+                if _alt is not None and _alt.provider != decision.provider:
+                    _alt_allow, _alt_reason = _require_router()._sync_cb.can_execute(_alt.provider)
+                    if _alt_allow:
+                        log.info(
+                            f"[breaker] fallback -> provider '{_alt.provider}' "
+                            f"(model={_alt.model})."
+                        )
+                        decision = _alt
+                    else:
+                        log.warning(
+                            f"[breaker] alternative '{_alt.provider}' also OPEN "
+                            f"({_alt_reason}); skipping rewrite."
+                        )
+                        decision = None
+                else:
+                    log.warning(
+                        "[breaker] no alternative provider available; skipping rewrite."
+                    )
+                    decision = None
+            else:
+                log.debug(f"[breaker] circuit CLOSED for provider '{decision.provider}'.")
+        except Exception as exc:
+            log.warning(f"[breaker] consultation failed ({exc}); proceeding with decision.")
+
+        if decision is None:
+            # Breaker blocked the chosen provider and no healthy alternative was
+            # found. Pass the request through unchanged (Hermes's own live endpoint
+            # stays authoritative) rather than silently dropping the call.
+            return {"request": request_raw}
+
     # Rewrite the *model* only when the decision actually changes it. We do
     # NOT inject ``base_url`` / ``api_key`` into the request: Hermes constructs
     # its OpenAI client with the base_url at client-build time, and passing
@@ -338,7 +454,6 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         # single-slot mirror so id-less behaviour is unchanged. This path is
         # NOT concurrency-safe by design (documented), but the primary Hermes
         # runtime always supplies a correlation id and never reaches it.
-        global _last_decision
         _last_decision = decision_dict
     log.info(
         f"Routing -> provider={decision.provider} model={decision.model} "

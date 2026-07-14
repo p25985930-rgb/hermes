@@ -185,6 +185,12 @@ class CircuitBreakerConfig:
     success_threshold: int = 2
     timeout_seconds: float = 30.0
     half_open_max_calls: int = 3
+    # ── V2.1: sliding-window dimension (additive; coexists with count-based
+    # threshold above). If 0/None the window dimension is disabled and the
+    # breaker behaves exactly as before (backward compatible).
+    window_seconds: float = 60.0
+    window_failure_rate: float = 0.5   # open if >=50% of windowed calls failed
+    window_min_calls: int = 10         # need at least this many windowed calls
 
 
 @dataclass

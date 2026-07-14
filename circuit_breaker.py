@@ -7,7 +7,7 @@ import asyncio
 import logging
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -31,6 +31,12 @@ class CircuitBreakerState:
     consecutive_successes: int = 0
     half_open_probes: int = 0
     updated_at: float = 0.0
+    # ── Sliding-window dimension (V2.1, additive; coexists with count-based
+    # evaluation so we neither replace nor duplicate existing behaviour) ──
+    # Rolling 60s failure events: list of epoch-seconds timestamps. Trimmed to
+    # the window on every read so it cannot grow unbounded.
+    window_failures: list[float] = field(default_factory=list)
+    window_successes: list[float] = field(default_factory=list)
 
 
 class CircuitBreaker:
@@ -71,17 +77,39 @@ class CircuitBreaker:
                     consecutive_failures INTEGER DEFAULT 0,
                     consecutive_successes INTEGER DEFAULT 0,
                     half_open_probes INTEGER DEFAULT 0,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    window_failures TEXT DEFAULT '[]',
+                    window_successes TEXT DEFAULT '[]'
                 )
             """)
+            # V2.1: add the sliding-window columns to an existing DB without
+            # dropping data (no-op on a fresh schema). Idempotent.
+            for col in ("window_failures", "window_successes"):
+                try:
+                    conn.execute(
+                        f"ALTER TABLE circuit_breakers ADD COLUMN {col} TEXT DEFAULT '[]'"
+                    )
+                except sqlite3.OperationalError:
+                    # column already exists
+                    pass
 
     def _load_state(self, provider: str) -> CircuitBreakerState:
         """Load state from database (synchronous, runs in executor)."""
         with sqlite3.connect(self.db_path) as conn:
+            # Explicit columns (not SELECT *) so adding window columns does not
+            # shift positional indices and break unpacking.
             row = conn.execute(
-                "SELECT * FROM circuit_breakers WHERE provider = ?", (provider,)
+                """
+                SELECT provider, state, failures, successes, last_failure,
+                       last_success, consecutive_failures, consecutive_successes,
+                       half_open_probes, updated_at,
+                       COALESCE(window_failures, '[]'), COALESCE(window_successes, '[]')
+                FROM circuit_breakers WHERE provider = ?
+                """,
+                (provider,),
             ).fetchone()
             if row:
+                import json as _json
                 return CircuitBreakerState(
                     provider=row[0],
                     state=CircuitState(row[1]),
@@ -93,6 +121,8 @@ class CircuitBreaker:
                     consecutive_successes=row[7],
                     half_open_probes=row[8],
                     updated_at=row[9],
+                    window_failures=_json.loads(row[10]) if row[10] else [],
+                    window_successes=_json.loads(row[11]) if row[11] else [],
                 )
             return CircuitBreakerState(provider=provider)
 
@@ -103,14 +133,16 @@ class CircuitBreaker:
 
     def _save_state(self, state: CircuitBreakerState) -> None:
         """Save state to database (synchronous, runs in executor)."""
+        import json as _json
         state.updated_at = time.time()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("""
                 INSERT INTO circuit_breakers (
                     provider, state, failures, successes, last_failure,
                     last_success, consecutive_failures, consecutive_successes,
-                    half_open_probes, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    half_open_probes, updated_at,
+                    window_failures, window_successes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider) DO UPDATE SET
                     state=excluded.state,
                     failures=excluded.failures,
@@ -120,11 +152,14 @@ class CircuitBreaker:
                     consecutive_failures=excluded.consecutive_failures,
                     consecutive_successes=excluded.consecutive_successes,
                     half_open_probes=excluded.half_open_probes,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    window_failures=excluded.window_failures,
+                    window_successes=excluded.window_successes
             """, (
                 state.provider, state.state.value, state.failures, state.successes,
                 state.last_failure, state.last_success, state.consecutive_failures,
-                state.consecutive_successes, state.half_open_probes, state.updated_at
+                state.consecutive_successes, state.half_open_probes, state.updated_at,
+                _json.dumps(state.window_failures), _json.dumps(state.window_successes),
             ))
 
     async def _save_state_async(self, state: CircuitBreakerState) -> None:
@@ -164,6 +199,50 @@ class CircuitBreaker:
         async with self._lock:
             return self._get_cached_state(provider)
 
+    # ── Sliding-window helpers (V2.1, additive) ──────────────────────────────
+    # These maintain a rolling timestamp log of recent success/failure events
+    # per provider. The count-based state machine above remains the primary
+    # gate; the window is a *secondary* gate that can additionally trip a
+    # CLOSED breaker to OPEN when the recent failure rate is high, even if the
+    # consecutive-failure count has not yet crossed its threshold. They coexist.
+
+    def _trim_window(self, state: CircuitBreakerState, now: float) -> None:
+        """Drop events older than window_seconds (lockless; caller holds lock)."""
+        window = self.config.window_seconds
+        if not window or window <= 0:
+            return
+        cutoff = now - window
+        state.window_failures = [t for t in state.window_failures if t >= cutoff]
+        state.window_successes = [t for t in state.window_successes if t >= cutoff]
+
+    def _window_should_open(self, state: CircuitBreakerState, now: float) -> tuple[bool, str]:
+        """Return (should_open, reason) from the rolling window (lockless)."""
+        cfg = self.config
+        if not cfg.window_seconds or cfg.window_seconds <= 0:
+            return False, ""  # window dimension disabled -> never trips on its own
+        self._trim_window(state, now)
+        total = len(state.window_failures) + len(state.window_successes)
+        if total < cfg.window_min_calls:
+            return False, ""  # not enough samples; defer to count-based logic
+        rate = len(state.window_failures) / total if total else 0.0
+        if rate >= cfg.window_failure_rate:
+            return True, (
+                f"window open (failure_rate {rate:.2f} >= "
+                f"{cfg.window_failure_rate:.2f} over {total} calls in "
+                f"{cfg.window_seconds:.0f}s)"
+            )
+        return False, ""
+
+    def _record_window(self, state: CircuitBreakerState, success: bool, now: float) -> None:
+        """Append an event to the rolling window (lockless; caller holds lock)."""
+        if not self.config.window_seconds or self.config.window_seconds <= 0:
+            return
+        if success:
+            state.window_successes.append(now)
+        else:
+            state.window_failures.append(now)
+        self._trim_window(state, now)
+
     async def async_can_execute(self, provider: str) -> tuple[bool, str]:
         """
         Check if request can execute.
@@ -174,6 +253,17 @@ class CircuitBreaker:
             now = time.time()
 
             if state.state == CircuitState.CLOSED:
+                # V2.1 (additive): the rolling-window gate can *additionally*
+                # trip OPEN even when the consecutive-failure count is below its
+                # threshold. If the window says open, we persist the state so
+                # subsequent decisions agree. The count-based path is untouched.
+                should_open, win_reason = self._window_should_open(state, now)
+                if should_open:
+                    state.state = CircuitState.OPEN
+                    state.last_failure = state.last_failure or now
+                    await self._save_state_async(state)
+                    log.warning(f"Circuit breaker {provider}: CLOSED -> OPEN ({win_reason})")
+                    return False, win_reason
                 return True, "closed"
 
             if state.state == CircuitState.OPEN:
@@ -214,6 +304,8 @@ class CircuitBreaker:
                 else:
                     state.half_open_probes += 1
 
+            # V2.1 (additive): record the rolling-window event.
+            self._record_window(state, True, time.time())
             await self._save_state_async(state)
 
     async def async_record_failure(self, provider: str, error: str) -> None:
@@ -234,6 +326,8 @@ class CircuitBreaker:
                     state.state = CircuitState.OPEN
                     log.warning(f"Circuit breaker {provider}: CLOSED -> OPEN ({state.consecutive_failures} consecutive failures)")
 
+            # V2.1 (additive): record the rolling-window event.
+            self._record_window(state, False, time.time())
             await self._save_state_async(state)
 
     async def async_reset(self, provider: str) -> None:
