@@ -264,4 +264,34 @@ classification:
   enabled: true
   model: "local"              # model to use for ML classification (future)
   threshold: 0.7              # confidence threshold for rule-based classification
-  fallback_route: "chat"
+
+# ── Phase 1: Capability brains (OPTIONAL, additive) ──────────────────────────
+# Users never pick a model — they pick a "capability" and the router resolves it
+# to the best brain. Model names live ONLY here. The router still speaks the
+# frozen Route enum internally; capabilities are a stable layer above it.
+#
+# brain tokens are either concrete "provider/model" strings or "auto/..." aliases
+# that leave model selection to the live endpoint (e.g. OmniRoute). Absent `brains:`
+# disables capability routing entirely and reverts to legacy route-based routing.
+brains:
+  conversation:
+    primary: "opencode-zen/hy3-free"
+    fallbacks: ["auto/best-free"]
+  coding:
+    primary: "auto/best-coding"
+    fallbacks: ["openrouter/qwen/qwen3-coder:free"]
+  reasoning:
+    primary: "auto/best-reasoning"
+    fallbacks: ["opencode-zen/hy3-free"]
+  local_private:
+    primary: "ollama/qwen3"
+    allow_cloud: false          # never route this capability to a cloud provider
+  vision:
+    primary: "gemini"
+    fallbacks: []
+
+# Chained-brain definitions (schema only; execution deferred — not in Phase 1).
+# A chain runs a sequence of capabilities in order (e.g. reasoning → coding →
+# verification). Provided now so the config loader is forward-compatible.
+chains:
+  reason_then_code: ["reasoning", "coding", "verification"]

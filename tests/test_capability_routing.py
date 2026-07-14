@@ -1,0 +1,256 @@
+"""Phase 1 capability-routing unit tests.
+
+These exercise the new capability layer in isolation and in integration with
+the existing decision oracle. They deliberately do NOT require a `brains:`
+section in the legacy test configs, so the existing suites stay green.
+
+Scope: capability classification, brain resolution (concrete + auto tokens),
+graceful fallback when no brain is eligible, and config-loader backward
+compatibility (absent `brains:` => empty dict, no behavior change).
+"""
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+plugin_dir = Path(__file__).parent.parent / "hermes_routing"
+sys.path.insert(0, str(plugin_dir))
+
+from hermes_routing import capabilities  # noqa: E402
+from hermes_routing.capability_router import CapabilityRouter  # noqa: E402
+from hermes_routing.config import RouteConfig  # noqa: E402
+from hermes_routing.models import BrainConfig, Decision, ProviderSpec  # noqa: E402
+from hermes_routing.contract import Policy, ProviderTier, Route  # noqa: E402
+
+
+# Minimal valid config WITHOUT a brains section (legacy shape).
+_LEGACY_YAML = """\
+providers:
+  local:
+    tier: local
+    base_url: http://localhost:11434/v1
+    api_key_env: OLLAMA_API_KEY
+    models: [llama3.2]
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: false
+    max_context: 8192
+    rpm_limit: 1000
+    tpm_limit: 1000000
+routes:
+  chat:
+    policy: balanced
+  code:
+    policy: best_quality
+  reasoning:
+    policy: best_quality
+classification:
+  enabled: true
+  model: local
+  threshold: 0.7
+  fallback_route: chat
+circuit_breaker:
+  failure_threshold: 5
+  success_threshold: 2
+  timeout_seconds: 30.0
+  half_open_max_calls: 3
+telemetry:
+  enabled: true
+  retention_days: 30
+  batch_size: 100
+  flush_interval_seconds: 5.0
+budgets:
+  default:
+    daily_limit_usd: 10.0
+    monthly_limit_usd: 100.0
+    alert_threshold_pct: 0.8
+"""
+
+# Config WITH a brains section (Phase 1 feature).
+_BRAINS_YAML = _LEGACY_YAML + """\
+brains:
+  coding:
+    primary: local/llama3.2
+    fallbacks: []
+  local_private:
+    primary: local/llama3.2
+    allow_cloud: false
+chains:
+  reason_then_code: ["reasoning", "coding", "verification"]
+"""
+
+
+class _FakeRouter:
+    """Stand-in for Router.decide() that records the route/model/policy it got."""
+
+    def __init__(self):
+        self.calls = []
+
+    def decide(self, route, model=None, messages=None, tools=None,
+               temperature=None, max_tokens=None, stream=False, route_policy=None):
+        self.calls.append((route, model, route_policy))
+        # Concrete model path: echo back the requested model as the decision.
+        return Decision(
+            provider="local",
+            model=model or "llama3.2",
+            base_url="http://localhost:11434/v1",
+            api_key_env="OLLAMA_API_KEY",
+            reason="fake",
+            score=1.0,
+        )
+
+
+class TestCapabilityClassification:
+    def test_coding_scores_high(self):
+        scores = capabilities.classify_capabilities(
+            [{"role": "user", "content": "Write a Python function to sort a list"}]
+        )
+        assert scores.get("coding", 0) >= 0.9
+        assert capabilities.CapabilityVector(scores=scores).top == "coding"
+
+    def test_reasoning_scores_high(self):
+        scores = capabilities.classify_capabilities(
+            [{"role": "user", "content": "Think step by step: why is the sky blue?"}]
+        )
+        assert scores.get("reasoning", 0) >= 0.85
+
+    def test_vision_scores_high(self):
+        scores = capabilities.classify_capabilities(
+            [{"role": "user", "content": "Describe this image"}]
+        )
+        assert scores.get("vision", 0) >= 0.9
+
+    def test_local_private_flagged(self):
+        scores = capabilities.classify_capabilities(
+            [{"role": "user", "content": "Run this locally on ollama, keep it private"}]
+        )
+        assert scores.get("local_private", 0) >= 0.9
+
+    def test_chat_fallback_is_low_signal(self):
+        scores = capabilities.classify_capabilities(
+            [{"role": "user", "content": "Hello, how are you today?"}]
+        )
+        # No strong capability should dominate; empty or conversation only.
+        assert scores.get("coding", 0) == 0
+        assert scores.get("reasoning", 0) == 0
+
+    def test_route_mapping(self):
+        assert capabilities.route_for_capability("coding") == Route.CODE
+        assert capabilities.route_for_capability("creative") == Route.CHAT
+        assert capabilities.route_for_capability("local_private") == Route.LOCAL
+        assert capabilities.route_for_capability("nonexistent") == Route.CHAT
+
+    def test_policy_resolves(self):
+        assert capabilities.policy_for_capability("coding") == Policy.BEST_QUALITY
+        assert capabilities.policy_for_capability("fast") == Policy.FASTEST
+        assert capabilities.policy_for_capability("cheap") == Policy.CHEAPEST
+
+
+class TestBrainTokenParsing:
+    def test_concrete_token(self):
+        is_auto, model = capabilities.parse_brain_token("opencode-zen/hy3-free")
+        assert is_auto is False
+        assert model == "opencode-zen/hy3-free"
+
+    def test_auto_token(self):
+        is_auto, model = capabilities.parse_brain_token("auto/best-coding")
+        assert is_auto is True
+        assert model is None
+
+    def test_ollama_token(self):
+        is_auto, model = capabilities.parse_brain_token("ollama/qwen3")
+        assert is_auto is False
+        assert model == "ollama/qwen3"
+
+
+class TestCapabilityRouter:
+    def _brains(self):
+        return {
+            "coding": BrainConfig(
+                capability="coding",
+                primary="local/llama3.2",
+                fallbacks=(),
+                policy="best_quality",
+                allow_cloud=None,
+            ),
+        }
+
+    def test_resolves_concrete_brain(self):
+        fake = _FakeRouter()
+        cr = CapabilityRouter(self._brains(), router=fake)
+        decision = cr.resolve("coding", model=None, messages=[{"role": "user", "content": "x"}])
+        assert decision is not None
+        # The brain primary token is passed through as the model (the live
+        # wildcard provider forwards it to the real endpoint, e.g. OmniRoute).
+        assert decision.model == "local/llama3.2"
+        assert decision.provider == "local"
+        # Route + policy override were passed to decide().
+        route, model, policy = fake.calls[0]
+        assert route == Route.CODE
+        assert policy is not None and policy.policy == Policy.BEST_QUALITY
+
+    def test_auto_brain_leaves_model(self):
+        brains = {
+            "coding": BrainConfig(capability="coding", primary="auto/best-coding", fallbacks=()),
+        }
+        fake = _FakeRouter()
+        cr = CapabilityRouter(brains, router=fake)
+        decision = cr.resolve("coding", model="opencode-zen/hy3-free",
+                              messages=[{"role": "user", "content": "x"}])
+        assert decision is not None
+        assert decision.auto_route is True
+        assert decision.model is None  # left to live endpoint
+
+    def test_no_brain_returns_none(self):
+        fake = _FakeRouter()
+        cr = CapabilityRouter(self._brains(), router=fake)
+        # "vision" has no configured brain -> caller should fall back.
+        assert cr.resolve("vision", model=None, messages=[{"role": "user", "content": "x"}]) is None
+
+    def test_allow_cloud_false_restricts_tiers(self):
+        brains = {
+            "local_private": BrainConfig(
+                capability="local_private", primary="local/llama3.2",
+                fallbacks=(), allow_cloud=False,
+            ),
+        }
+        fake = _FakeRouter()
+        cr = CapabilityRouter(brains, router=fake)
+        cr.resolve("local_private", model=None, messages=[{"role": "user", "content": "x"}])
+        _, _, policy = fake.calls[0]
+        assert policy is not None
+        assert policy.preferred_tiers == (ProviderTier.LOCAL,)
+
+    def test_has_brains_false_when_empty(self):
+        assert CapabilityRouter({}, _FakeRouter()).has_brains() is False
+
+
+class TestConfigBackwardCompat:
+    def test_no_brains_section_is_empty(self):
+        tmp = Path(tempfile.mkdtemp()) / "router.yaml"
+        tmp.write_text(_LEGACY_YAML, encoding="utf-8")
+        cfg = RouteConfig(tmp)
+        rc = cfg.build_router_config()
+        assert rc.brains == {}
+        assert rc.chains == {}
+
+    def test_brains_section_parsed(self):
+        tmp = Path(tempfile.mkdtemp()) / "router.yaml"
+        tmp.write_text(_BRAINS_YAML, encoding="utf-8")
+        cfg = RouteConfig(tmp)
+        rc = cfg.build_router_config()
+        assert "coding" in rc.brains
+        assert rc.brains["coding"].primary == "local/llama3.2"
+        assert rc.brains["local_private"].allow_cloud is False
+        # Chains schema is parsed but unused in Phase 1.
+        assert rc.chains.get("reason_then_code") == ["reasoning", "coding", "verification"]
+
+    def test_legacy_yaml_still_loads_without_error(self):
+        # Guard against regressions in the main config loader.
+        tmp = Path(tempfile.mkdtemp()) / "router.yaml"
+        tmp.write_text(_LEGACY_YAML, encoding="utf-8")
+        cfg = RouteConfig(tmp)
+        rc = cfg.build_router_config()
+        assert "chat" in rc.routes
+        assert rc.brains == {}

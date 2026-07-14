@@ -146,6 +146,10 @@ class Decision:
     api_key_env: str
     reason: str = ""
     score: float = 0.0
+    # Phase 1: when True, the brain is an ``auto/`` alias and the concrete model
+    # is intentionally left to the live endpoint (OmniRoute). The adapter should
+    # stash the capability for budget/observability but NOT rewrite the model.
+    auto_route: bool = False
 
 
 @dataclass
@@ -227,6 +231,22 @@ class BudgetConfig:
 
 
 @dataclass
+class BrainConfig:
+    """Phase 1 — logical capability brain (config-driven, additive).
+
+    Maps a capability (e.g. ``coding``) to a primary model token plus optional
+    fallbacks. Model tokens are either concrete ``provider/model`` strings or
+    ``auto/...`` aliases that leave the model selection to the live endpoint.
+    This is NOT part of the frozen contract — it is internal config.
+    """
+    capability: str = ""
+    primary: str | None = None
+    fallbacks: tuple[str, ...] = ()
+    policy: str | None = None
+    allow_cloud: bool | None = None
+
+
+@dataclass
 class ClassificationConfig:
     enabled: bool = True
     model: str = "local"
@@ -249,6 +269,9 @@ class RouterConfig:
     providers: dict[str, ProviderSpec]
     policies: dict[str, Policy]
     route_names: list[str]
+    # Phase 1 (additive): capability brains. Empty when `brains:` absent.
+    brains: dict[str, BrainConfig] = field(default_factory=dict)
+    chains: dict[str, list[str]] = field(default_factory=dict)
 
     def get_route_policy(self, route_name: str) -> RoutePolicyInternal:
         return self.routes.get(route_name, self.routes.get("chat", self.routes.get("default", RoutePolicyInternal(

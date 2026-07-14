@@ -5,6 +5,7 @@ Policy-based LLM routing with circuit breakers, hedging, telemetry, and budgets.
 from __future__ import annotations
 
 from .adapter import register as register  # Hermes plugin entry point (register(ctx))
+from .capability_router import CapabilityRouter
 from .circuit_breaker import CircuitBreaker, CircuitBreakerState, SyncCircuitBreaker
 from .classifier import ClassificationResult, Classifier
 from .config import RouteConfig, get_config, reload_config
@@ -42,6 +43,7 @@ from .models import (
     TelemetryRecord,
     TokenUsage,
     Usage,
+    BrainConfig,
 )
 from .models import (
     ProviderSpec as InternalProviderSpec,
@@ -59,7 +61,7 @@ from .router import BudgetTracker, Router, RoutingContext
 from .router import ProviderChoice as RouterProviderChoice
 from .telemetry import TelemetryQuery, TelemetryStats, TelemetryStore, create_telemetry_store
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     # Contract (frozen)
@@ -124,6 +126,7 @@ __all__ = [
     "BudgetTracker",
     "RouterProviderChoice",
     "RoutingContext",
+    "CapabilityRouter",
     # Plugin
     "HermesRoutingPlugin",
     "get_plugin",

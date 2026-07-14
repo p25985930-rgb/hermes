@@ -908,6 +908,7 @@ class Router:
         temperature: float | None = None,
         max_tokens: int | None = None,
         stream: bool = False,
+        route_policy: "RoutePolicyInternal | None" = None,
     ) -> Decision:
         """Synchronous decision oracle
 
@@ -937,7 +938,7 @@ class Router:
             tools=tools,
             stream=stream,
             metadata={},
-            route_policy=None,
+            route_policy=route_policy,
         )
         # Reuse the async selection logic synchronously via the bundled
         # SyncCircuitBreaker (no network I/O — CB state is in-memory + SQLite).

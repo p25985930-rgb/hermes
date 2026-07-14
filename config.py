@@ -24,6 +24,7 @@ from .models import (
     RoutePolicyInternal,
     RouterConfig,
     TelemetryConfig,
+    BrainConfig,
 )
 
 log = logging.getLogger("hermes.routing.config")
@@ -225,6 +226,36 @@ class RouteConfig:
             fallback_route=Route(cls.get("fallback_route", "chat")),
         )
 
+    def brains_cfg(self) -> dict[str, BrainConfig]:
+        """Phase 1 — logical capability brains (optional config section).
+
+        Absent ``brains:`` yields an empty dict, so the capability router behaves
+        as a pass-through (legacy route-based routing is used unchanged).
+        """
+        raw_brains = self._c().get("brains", {}) or {}
+        out: dict[str, BrainConfig] = {}
+        for cap, cfg in raw_brains.items():
+            if not isinstance(cfg, dict):
+                continue
+            out[str(cap)] = BrainConfig(
+                capability=str(cap),
+                primary=cfg.get("primary"),
+                fallbacks=tuple(cfg.get("fallbacks", []) or []),
+                policy=cfg.get("policy"),
+                allow_cloud=cfg.get("allow_cloud"),
+            )
+        return out
+
+    def chains_cfg(self) -> dict[str, list[str]]:
+        """Phase 1 — chained-brain definitions (schema only; execution deferred).
+
+        This accessor is provided so the config loader is forward-compatible with
+        the (out-of-scope-for-this-PR) chaining feature. It is never read by the
+        Phase 1 code path.
+        """
+        raw = self._c().get("chains", {}) or {}
+        return {str(k): list(v) for k, v in raw.items() if isinstance(v, (list, tuple))}
+
     def providers_cfg(self) -> dict[str, dict]:
         return dict(self._c().get("providers", {}))
 
@@ -362,6 +393,8 @@ class RouteConfig:
             providers=providers,
             policies=self.policy_cfg(),
             route_names=list(routes.keys()),
+            brains=self.brains_cfg(),
+            chains=self.chains_cfg(),
         )
 
 

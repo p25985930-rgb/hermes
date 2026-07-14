@@ -181,6 +181,22 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     if not isinstance(request_raw, dict):
         return {"request": request_raw} if request_raw is None else {"request": request_raw}
 
+    # ── PATH Y: explicit user-pin override guard ──────────────────────────
+    # When the request carries an explicit user-pinned model signal
+    # (e.g. a /model override set by the user), NO capability routing or
+    # model/provider rewrite may occur. The user's explicit choice is
+    # authoritative. We return the request unchanged — preserving model,
+    # provider, streaming flag, and all metadata. This is purely additive:
+    # the key is absent (False) for every non-pinned request, so default
+    # routing behaviour is untouched.
+    user_pinned = kwargs.get("user_pinned_model", False)
+    if user_pinned:
+        log.debug(
+            "[PATH Y] user_pinned_model=True — bypassing routing, "
+            f"model={request_raw.get('model')} preserved."
+        )
+        return {"request": request_raw}
+
     # Check streaming flags FIRST - before any deep copies or mutations
     streaming = bool(kwargs.get("stream", False) or request_raw.get("stream", False))
     model_raw = str(request_raw.get("model", "")).lower()
@@ -203,17 +219,51 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     stream = bool(kwargs.get("stream", False))
 
     # ── Step 4: Intention Classification ──────────────────────────────────
-    # Classify the incoming user message so routing policies shift dynamically
-    # between code / chat / reasoning (and the other Route categories). The
-    # decision oracle uses this route to select the matching RoutePolicyInternal
-    # (policy, tiers, latency/cost ceilings), which is what actually changes
-    # the routing behaviour — not the model string.
+    # Classify the incoming user message so routing policies shift dynamically.
+    # Phase 1: prefer the CAPABILITY router (logical capability → brain) when
+    # brains are configured; otherwise fall back to the legacy single-Route
+    # classifier (chat/code/reasoning/...). The decision oracle still uses a
+    # frozen Route internally — capabilities are a layer above it.
     route = "chat"
+    capability = None
+    decision = None
     try:
         plugin_for_cls = _get_plugin()
         classifier = getattr(plugin_for_cls, "_classifier", None)
+        cap_router = getattr(plugin_for_cls, "_capability_router", None)
         cls_cfg = plugin_for_cls._router.config.classification
-        if classifier is not None and cls_cfg.enabled:
+
+        # Phase 1: weighted capability classification (multi-signal).
+        if cap_router is not None and cap_router.has_brains() and cls_cfg.enabled:
+            from .capabilities import classify_capabilities
+            cap_scores = classify_capabilities(messages)
+            capability = cap_scores.get("top") if hasattr(cap_scores, "top") else None
+            if capability is not None:
+                cap_decision = cap_router.resolve(
+                    capability=capability,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    stream=stream,
+                )
+                if cap_decision is not None:
+                    # Capability routing succeeded. The winning capability maps
+                    # to a frozen Route for the wire layer + telemetry.
+                    from .capabilities import route_for_capability
+                    route = route_for_capability(capability).value
+                    log.info(
+                        f"[capability] cap={capability} route={route} "
+                        f"auto_route={cap_decision.auto_route} "
+                        f"model={cap_decision.model or '(auto)'} "
+                        f"provider={cap_decision.provider}"
+                    )
+                    decision = cap_decision
+                else:
+                    # No eligible brain (e.g. circuit breakers open for all
+                    # candidates). Fall through to legacy classification.
+                    capability = None
+
+        if decision is None and classifier is not None and cls_cfg.enabled:
             cls_result = classifier.classify(messages)
             route = cls_result.route.value
             log.info(
@@ -222,19 +272,21 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
             )
     except Exception as exc:  # classification must never break the request
         log.warning(f"Intention classification failed ({exc}); defaulting to chat.")
+        decision = None
 
-    try:
-        plugin = _get_plugin()
-        decision = plugin._router.decide(
-            route=route,
-            model=model,
-            messages=messages,
-            tools=tools,
-            stream=stream,
-        )
-    except Exception as exc:  # routing must never break the user's request
-        log.warning(f"Routing decision failed ({exc}); passing request through unchanged.")
-        return None
+    if decision is None:
+        try:
+            plugin = _get_plugin()
+            decision = plugin._router.decide(
+                route=route,
+                model=model,
+                messages=messages,
+                tools=tools,
+                stream=stream,
+            )
+        except Exception as exc:  # routing must never break the user's request
+            log.warning(f"Routing decision failed ({exc}); passing request through unchanged.")
+            return None
 
     # Rewrite the *model* only when the decision actually changes it. We do
     # NOT inject ``base_url`` / ``api_key`` into the request: Hermes constructs
@@ -243,7 +295,11 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     # ``Completions.create() got an unexpected keyword argument 'base_url'``.
     # The router's role here is circuit-breaker gating + observability; the
     # live endpoint is already owned by Hermes's own config.
-    if decision.model and decision.model != model:
+    #
+    # Phase 1: an ``auto_route`` decision (brain = ``auto/...`` alias) leaves the
+    # model to the live endpoint on purpose — so we skip the rewrite, but still
+    # stash the decision for budget/observability (see below).
+    if decision.model and decision.model != model and not decision.auto_route:
         request["model"] = decision.model
 
     # Stash the decision keyed by Hermes' request correlation id so that the
@@ -258,6 +314,9 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         "model": decision.model,
         "base_url": decision.base_url,
         "route": route,
+        # Phase 1: the winning capability (None under legacy path). Useful for
+        # per-capability budget/observability without changing the contract.
+        "capability": capability,
     }
     correlation_id = (
         kwargs.get("api_request_id") or kwargs.get("task_id") or kwargs.get("turn_id")

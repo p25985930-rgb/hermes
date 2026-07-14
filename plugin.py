@@ -20,6 +20,7 @@ from .contract import (
     RouteResponse,
     RouterPlugin,
 )
+from .capability_router import CapabilityRouter
 from .models import (
     RoutePolicyInternal,
     RouterConfig,
@@ -48,6 +49,7 @@ class HermesRoutingPlugin(RouterPlugin):
         self._router: Router | None = None
         self._classifier: Classifier | None = None
         self._budget: BudgetTracker | None = None
+        self._capability_router: CapabilityRouter | None = None
         self._initialized = False
         self._shutdown_event = asyncio.Event()
 
@@ -82,6 +84,9 @@ class HermesRoutingPlugin(RouterPlugin):
             budget=self._budget,
         )
         self._classifier = Classifier(self._router_config.classification)
+        self._capability_router = CapabilityRouter(
+            brains=self._router_config.brains, router=self._router
+        )
 
     async def initialize(self, config_path: str | None = None) -> None:
         """Initialize all plugin components."""
@@ -127,6 +132,9 @@ class HermesRoutingPlugin(RouterPlugin):
         )
 
         self._classifier = Classifier(self._router_config.classification)
+        self._capability_router = CapabilityRouter(
+            brains=self._router_config.brains, router=self._router
+        )
 
         self._initialized = True
         log.info("Hermes Routing Plugin initialized successfully")
