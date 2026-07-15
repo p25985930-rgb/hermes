@@ -970,7 +970,20 @@ class Router:
         )
 
     def _select_provider_sync(self, request: RouteRequestInternal) -> ProviderChoice:
-        """Synchronous variant of ``_select_provider`` (no network calls)."""
+        """Synchronous variant of ``_select_provider`` (no network calls).
+
+        v3.0 (safe enforcement): the circuit breaker is the *authority* over
+        which providers may be selected. Providers whose breaker is OPEN are
+        skipped before scoring, so ``decide()`` never returns a dead endpoint.
+        When the breaker-gated, model-filtered pool is exhausted (e.g. every
+        cloud provider is OPEN), the oracle relaxes the model constraint and
+        falls back to a *local* route pool — keeping the request alive on the
+        local endpoint instead of raising and forcing a hard pass-through. This
+        is strictly within the plugin's authority: it only changes the
+        *model* the request is rewritten to, never the destination endpoint
+        (``base_url`` / ``api_key``). Endpoint selection stays owned by Hermes
+        Core, exactly as the adapter seam requires.
+        """
         route_name = request.route.value if hasattr(request.route, "value") else str(request.route)
         policy = request.route_policy or self.config.get_route_policy(route_name)
         available = list(self.config.providers.values())
@@ -980,38 +993,78 @@ class Router:
 
         cb = self._sync_cb
         est_tokens_in, est_tokens_out = self._estimate_tokens(request)
-        choices: list[ProviderChoice] = []
-        for provider in filtered:
-            health = cb.get_health(provider.name)
-            can_execute, reason = cb.can_execute(provider.name)
-            if not can_execute:
-                log.debug(f"Circuit breaker blocks {provider.name}: {reason}")
-                continue
-            est_latency = int(health.latency_ms) if health.latency_ms > 0 else 1000
-            est_cost = self._estimate_cost(provider, request.model or provider.models[0], est_tokens_in, est_tokens_out)
-            # Budget is reconciled at execution time (record_spending); the
-            # synchronous decision oracle only gates on circuit-breaker health
-            # and capability fit to avoid blocking the middleware callback.
-            score = self._score_provider(provider, request.model or provider.models[0], policy, health, est_latency, est_cost)
-            quality = 0.7 if provider.tier == ProviderTier.PAID else (0.5 if provider.tier == ProviderTier.FREE else 0.8)
-            # Resolve the concrete model to hand back: prefer the incoming
-            # request model; otherwise the provider's first *real* model
-            # (never the "*" wildcard used for pass-through providers).
-            concrete = [m for m in provider.models if m != "*"]
-            chosen_model = request.model or (concrete[0] if concrete else provider.models[0])
-            choices.append(ProviderChoice(
-                provider=provider,
-                model=chosen_model,
-                estimated_latency_ms=est_latency,
-                estimated_cost_per_1k=est_cost,
-                quality_score=quality,
-                reason=f"Policy {policy.policy.value}, score {score:.3f}",
-                score=score,
-            ))
-        if not choices:
-            raise ValueError("No available providers after filtering (circuit breakers, budget, capabilities)")
-        choices.sort(key=lambda c: c.score, reverse=True)
-        return choices[0]
+
+        def _score_pool(pool: list, model_for_scoring: str | None) -> list[ProviderChoice]:
+            """Score a list of providers honoring the circuit breaker.
+
+            Returns only providers whose breaker is CLOSED/HALF_OPEN and sorted
+            by descending score (the breaker gate is the enforcement point).
+            """
+            choices: list[ProviderChoice] = []
+            for provider in pool:
+                health = cb.get_health(provider.name)
+                can_execute, reason = cb.can_execute(provider.name)
+                if not can_execute:
+                    log.debug(f"Circuit breaker blocks {provider.name}: {reason}")
+                    continue
+                est_latency = int(health.latency_ms) if health.latency_ms > 0 else 1000
+                est_cost = self._estimate_cost(
+                    provider, model_for_scoring or provider.models[0], est_tokens_in, est_tokens_out
+                )
+                score = self._score_provider(
+                    provider, model_for_scoring or provider.models[0], policy, health, est_latency, est_cost
+                )
+                quality = 0.7 if provider.tier == ProviderTier.PAID else (
+                    0.5 if provider.tier == ProviderTier.FREE else 0.8
+                )
+                concrete = [m for m in provider.models if m != "*"]
+                chosen_model = model_for_scoring or (concrete[0] if concrete else provider.models[0])
+                choices.append(ProviderChoice(
+                    provider=provider,
+                    model=chosen_model,
+                    estimated_latency_ms=est_latency,
+                    estimated_cost_per_1k=est_cost,
+                    quality_score=quality,
+                    reason=f"Policy {policy.policy.value}, score {score:.3f}",
+                    score=score,
+                ))
+            choices.sort(key=lambda c: c.score, reverse=True)
+            return choices
+
+        # ── Primary pass: model-filtered pool, breaker-gated. ───────────────
+        choices = _score_pool(filtered, request.model)
+        if choices:
+            return choices[0]
+
+        # ── v3.0 safe recovery: every healthy (CLOSED/HALF_OPEN) provider was
+        # filtered out by the model constraint — i.e. those that support the
+        # requested model all have an OPEN circuit. Relax the model constraint
+        # and prefer a LOCAL provider (which the live runtime can serve without
+        # any network/endpoint change). This is the "all cloud OPEN -> local"
+        # enforcement path. It still honors the breaker: an OPEN local provider
+        # is skipped too, so we only ever return a provider that can execute.
+        log.info(
+            "[v3.0-breaker] requested-model pool exhausted by OPEN breakers; "
+            f"relaxing model constraint, preferring LOCAL tier for route '{route_name}'."
+        )
+        local_pool = [p for p in available if p.tier == ProviderTier.LOCAL]
+        local_choices = _score_pool(local_pool, None)
+        if local_choices:
+            # Mark the decision so the adapter can signal local fallback.
+            local_choices[0] = ProviderChoice(
+                **{**vars(local_choices[0]), "reason": local_choices[0].reason + " [v3.0 local-fallback]"}
+            )
+            return local_choices[0]
+
+        # ── Last resort: any provider whose breaker is CLOSED/HALF_OPEN, model
+        # unconstrained. Still never returns an OPEN provider.
+        any_choices = _score_pool(available, None)
+        if any_choices:
+            return any_choices[0]
+
+        raise ValueError(
+            "No available providers after filtering (all providers OPEN in circuit breaker)"
+        )
 
     async def route_stream(
         self, request: RouteRequestInternal

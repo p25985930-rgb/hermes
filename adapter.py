@@ -372,9 +372,13 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         # provider, fall back to an alternative provider; if none is available,
         # skip the rewrite and pass the request through unchanged (the live
         # endpoint remains authoritative) while still logging the blocked gate.
+        decision_provider_blocked = decision.provider if decision is not None else None
         try:
             _cb_allow, _cb_reason = _require_router()._sync_cb.can_execute(decision.provider)
             if not _cb_allow:
+                # Capture the blocked provider name for the v3.0 fallback log
+                # before any reassignment nulls ``decision`` below.
+                decision_provider_blocked = decision.provider
                 log.warning(
                     f"[breaker] circuit OPEN for provider '{decision.provider}' "
                     f"({_cb_reason}); attempting alternative provider."
@@ -416,18 +420,48 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
             log.warning(f"[breaker] consultation failed ({exc}); proceeding with decision.")
 
         if decision is None:
-            # Breaker blocked the chosen provider and no healthy alternative was
-            # found. Pass the request through unchanged (Hermes's own live endpoint
-            # stays authoritative) rather than silently dropping the call.
-            return {"request": request_raw}
+            # v3.0 safe enforcement: the breaker blocked the chosen provider
+            # *for the requested model*. Re-query the oracle WITHOUT the model
+            # constraint so it can relax to a LOCAL pool (or any healthy
+            # provider) instead of giving up. This is the middleware-side hook
+            # that turns "breaker OPEN" into an actual alternative selection
+            # rather than a silent pass-through. It still only ever changes the
+            # *model* — never base_url/api_key (endpoint stays with Hermes Core).
+            try:
+                _fb_decision = _get_plugin()._router.decide(
+                    route=route,
+                    model=None,  # relax the model constraint to reach local/any pool
+                    messages=messages,
+                    tools=tools,
+                    stream=stream,
+                    route_policy=None,
+                )
+                if _fb_decision is not None:
+                    log.info(
+                        f"[v3.0-breaker] OPEN breaker for '{decision_provider_blocked}' "
+                        f"— relaxed to alternative '{_fb_decision.provider}' "
+                        f"model={_fb_decision.model} ({_fb_decision.reason})."
+                    )
+                    decision = _fb_decision
+            except Exception as _fb_exc:
+                log.warning(f"[v3.0-breaker] fallback query failed ({_fb_exc}); passing through unchanged.")
+            if decision is None:
+                # Genuinely nothing available (all providers OPEN) — pass through
+                # unchanged so the call still reaches Hermes's live endpoint
+                # (Core's own fallback_providers can then engage) rather than
+                # silently dropping the request.
+                return {"request": request_raw}
 
     # Rewrite the *model* only when the decision actually changes it. We do
     # NOT inject ``base_url`` / ``api_key`` into the request: Hermes constructs
     # its OpenAI client with the base_url at client-build time, and passing
     # ``base_url`` as a per-call kwarg raises
-    # ``Completions.create() got an unexpected keyword argument 'base_url'``.
-    # The router's role here is circuit-breaker gating + observability; the
-    # live endpoint is already owned by Hermes's own config.
+    # ``Completions.create() got an unexpected keyword argument 'base_url'``
+    # (verified against openai 2.24.0). The router's role here is
+    # circuit-breaker gating + observability; the live endpoint is already
+    # owned by Hermes's own config. This is a hard contract: any injected
+    # base_url/api_key would crash every chat-completions call, so it is
+    # intentionally and permanently forbidden.
     #
     # Phase 1: an ``auto_route`` decision (brain = ``auto/...`` alias) leaves the
     # model to the live endpoint on purpose — so we skip the rewrite, but still
