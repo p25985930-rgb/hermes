@@ -16,19 +16,85 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 log = logging.getLogger("hermes.routing.watchdog")
 
-# Defaults mirror the Phase 7 directive.
+# ── Endpoint resolution (v3.4) ───────────────────────────────────────────────
+# Historically the watchdog hardcoded its probe to http://localhost:20128/v1.
+# That made it impossible to trip the breaker by repointing Hermes's *configured*
+# primary endpoint (model.base_url in config.yaml) to a dead port during an
+# outage simulation. v3.4 makes the watchdog probe the *configured* primary
+# endpoint instead, so an outage at the configured base_url is detected.
+#
+# Resolution order (highest precedence first):
+#   1. HERMES_ROUTING_WATCHDOG_ENDPOINT  — explicit override (preserves prior API).
+#   2. The active Hermes config.yaml ``model.base_url`` (the real primary the
+#      operator manages). /models is appended if the value is a bare base_url.
+#   3. DEFAULT_ENDPOINT  — legacy hardcoded fallback (backward compatibility).
 DEFAULT_ENDPOINT = "http://localhost:20128/v1/models"
 DEFAULT_PROVIDER_KEY = "hermes"  # the live primary provider in the plugin namespace
 DEFAULT_INTERVAL_SECONDS = 60.0
 DEFAULT_CONSECUTIVE_THRESHOLD = 3
 DEFAULT_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _resolve_hermes_config_path() -> Path | None:
+    """Locate the active Hermes config.yaml.
+
+    Order: HERMES_ROUTING_HERMES_CONFIG -> HERMES_CONFIG_PATH -> HERMES_HOME/config.yaml
+    -> ~/.hermes/config.yaml. Returns None if none exist.
+    """
+    for env in ("HERMES_ROUTING_HERMES_CONFIG", "HERMES_CONFIG_PATH"):
+        p = os.environ.get(env)
+        if p and Path(p).is_file():
+            return Path(p)
+    home = os.environ.get("HERMES_HOME")
+    if home:
+        p = Path(home) / "config.yaml"
+        if p.is_file():
+            return p
+    p = Path.home() / ".hermes" / "config.yaml"
+    if p.is_file():
+        return p
+    return None
+
+
+def resolve_primary_endpoint() -> str:
+    """Resolve the watchdog's probe endpoint from the configured primary.
+
+    Returns the explicit override, else the active Hermes config.yaml
+    ``model.base_url`` + ``/models`` suffix, else ``DEFAULT_ENDPOINT``.
+    """
+    override = os.environ.get("HERMES_ROUTING_WATCHDOG_ENDPOINT")
+    if override:
+        log.info(f"[watchdog] endpoint override via HERMES_ROUTING_WATCHDOG_ENDPOINT={override}")
+        return override
+
+    cfg_path = _resolve_hermes_config_path()
+    if cfg_path is not None:
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            base = data.get("model", {}).get("base_url") if isinstance(data.get("model"), dict) else None
+            if not base and isinstance(data.get("model"), str):
+                # tolerate model: "provider" scalar form — no base_url there
+                base = None
+            if base:
+                base = str(base).rstrip("/")
+                endpoint = base if base.endswith("/models") else f"{base}/models"
+                log.info(f"[watchdog] endpoint from {cfg_path.name} model.base_url -> {endpoint}")
+                return endpoint
+        except Exception as exc:  # never let config errors break watchdog setup
+            log.warning(f"[watchdog] failed to read model.base_url from {cfg_path}: {exc!r}")
+
+    log.info(f"[watchdog] endpoint fallback to DEFAULT_ENDPOINT={DEFAULT_ENDPOINT}")
+    return DEFAULT_ENDPOINT
 
 
 async def _default_probe(
@@ -159,7 +225,7 @@ class Watchdog:
 def start_watchdog(
     circuit_breaker: Any,
     provider_key: str = DEFAULT_PROVIDER_KEY,
-    endpoint: str = DEFAULT_ENDPOINT,
+    endpoint: str | None = None,
     interval_seconds: float = DEFAULT_INTERVAL_SECONDS,
     consecutive_threshold: int = DEFAULT_CONSECUTIVE_THRESHOLD,
     probe_timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
@@ -167,10 +233,17 @@ def start_watchdog(
 ) -> "asyncio.Task | None":
     """Schedule the watchdog on the running event loop.
 
+    ``endpoint`` defaults to ``None``, which means "resolve the configured
+    primary endpoint" (v3.4): explicit override -> active Hermes config.yaml
+    ``model.base_url`` -> ``DEFAULT_ENDPOINT`` fallback. Pass a literal string
+    (e.g. ``DEFAULT_ENDPOINT``) to force the legacy behaviour.
+
     Returns the asyncio.Task, or None if there is no running loop (so callers
     can decide whether to start it another way). Never raises — a failure to
     schedule must not break plugin registration.
     """
+    if endpoint is None:
+        endpoint = resolve_primary_endpoint()
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

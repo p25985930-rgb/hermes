@@ -222,9 +222,8 @@ def schedule_watchdog_on_loop() -> None:
         _watchdog_task = _wd.start_watchdog(
             _require_router().circuit_breaker,
             provider_key=_live_provider_key,
-            endpoint=os.environ.get(
-                "HERMES_ROUTING_WATCHDOG_ENDPOINT", _wd.DEFAULT_ENDPOINT
-            ),
+            # endpoint=None -> resolve_primary_endpoint(): explicit override ->
+            # active Hermes config.yaml model.base_url -> DEFAULT_ENDPOINT.
         )
     except Exception as exc:  # watchdog is best-effort; never break a request
         log.warning(
@@ -895,9 +894,9 @@ def register(ctx) -> None:
         _watchdog_task = _watchdog_mod.start_watchdog(
             _require_router().circuit_breaker,
             provider_key=_live_provider_key,
-            endpoint=os.environ.get(
-                "HERMES_ROUTING_WATCHDOG_ENDPOINT", _watchdog_mod.DEFAULT_ENDPOINT
-            ),
+            # endpoint=None -> resolve_primary_endpoint() (v3.4): reads the
+            # configured primary endpoint from Hermes config.yaml so an outage
+            # at that base_url is detected and trips the circuit breaker.
         )
     except Exception as exc:  # watchdog is best-effort; never break registration
         log.warning(f"hermes-routing: watchdog not started in register() (non-fatal): {exc}")

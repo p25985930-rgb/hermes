@@ -1,7 +1,7 @@
 # Hermes Agent plugin manifest — Thin Adapter for hermes_routing.
 # Registered via the `hermes_agent.plugins` entry point group (see pyproject.toml).
 name: hermes-routing
-version: "3.2.0"
+version: "3.4.0"
 description: "Policy-based routing middleware"
 # Entry function invoked by Hermes's plugin loader: register(ctx).
 # The loader import the package and calls its top-level ``register()``
