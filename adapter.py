@@ -22,6 +22,7 @@ Why not ``pre_llm_call`` + ``ctx.config``?
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -175,6 +176,62 @@ def _register_live_provider(model: str, base_url: str, api_key_env: str = "") ->
 
 # ── Middleware: the routing seam ─────────────────────────────────────────────
 
+def schedule_watchdog_on_loop() -> None:
+    """Schedule the self-healing watchdog on Hermes's *live* runtime event loop.
+
+    Background (verified this host, 2026-07-15): ``register()`` is invoked from a
+    synchronous, loop-less context, so the ``start_watchdog()`` call there always
+    hits ``asyncio.get_running_loop()`` -> RuntimeError -> returns ``None``. The
+    watchdog module is fine but is **never actually scheduled**, so it never runs
+    its 60s ping loop in production (12x "no running event loop at start; watchdog
+    not scheduled" in agent.log; 0x forced-OPEN ever).
+
+    The fix: the *first* ``llm_request_middleware`` call executes inside Hermes's
+    persistent runtime asyncio loop. We capture that loop here and schedule the
+    watchdog task on it. This is the only correct binding point:
+
+      * The CircuitBreaker the watchdog drives holds an ``asyncio.Lock`` bound to
+        a single loop. The SAME loop services every chat-completions request, so
+        the watchdog's ``await cb.async_force_open/reset`` calls run on the loop
+        that owns the lock (no cross-loop ``RuntimeError``).
+      * Bindable at request time means the task lives for the whole process
+        lifetime, so the watchdog actually runs its 60s ping loop from startup.
+
+    Best-effort and idempotent: never raises; starts the task at most once. If a
+    previously-started task has already finished, we clear it and allow a later
+    request to retry scheduling.
+    """
+    global _watchdog_task
+    if _watchdog_task is not None and not _watchdog_task.done():
+        return  # already running
+    # This function is only ever meaningful inside a running event loop (it is
+    # called from llm_request_middleware, which Hermes invokes on its live
+    # runtime loop). Use get_running_loop(): if there is no running loop we are
+    # not in a request context yet and must defer (a stray sync caller must not
+    # spin up a loop of its own — that would bind the watchdog to the wrong
+    # loop and split the CircuitBreaker's lock across loops).
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # no running loop in this context — try again on the next request
+    try:
+        from . import watchdog as _wd
+
+        if _watchdog_task is not None and _watchdog_task.done():
+            _watchdog_task = None  # previous attempt finished; allow retry
+        _watchdog_task = _wd.start_watchdog(
+            _require_router().circuit_breaker,
+            provider_key=_live_provider_key,
+            endpoint=os.environ.get(
+                "HERMES_ROUTING_WATCHDOG_ENDPOINT", _wd.DEFAULT_ENDPOINT
+            ),
+        )
+    except Exception as exc:  # watchdog is best-effort; never break a request
+        log.warning(
+            f"hermes-routing: watchdog not scheduled on live loop (non-fatal): {exc}"
+        )
+
+
 def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     """``llm_request`` middleware callback.
 
@@ -184,6 +241,16 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     ``api_key`` accordingly, recording which provider we chose so the feedback
     hooks can report the outcome under the same key.
     """
+    # ── Watchdog scheduling (Phase 11 / v3.3) ──────────────────────────────
+    # This middleware runs inside Hermes's live runtime event loop, so it is the
+    # correct (and only reliable) place to bind the self-healing watchdog task.
+    # register() has no running loop, so the watchdog is started here on the
+    # first request instead. Idempotent + best-effort; never affects the request.
+    try:
+        schedule_watchdog_on_loop()
+    except Exception as exc:  # never let scheduling break the request path
+        log.debug(f"watchdog scheduling skipped: {exc}")
+
     # _last_decision is the id-less backward-compat mirror; declared once here
     # so assignments in any branch are consistently module-global.
     global _last_decision
@@ -816,8 +883,11 @@ def register(ctx) -> None:
     ctx.register_hook("api_request_error", api_request_error_hook)
     ctx.register_hook("post_api_request", post_api_request_hook)
 
-    # Phase 7 (v2.3): start the self-healing watchdog on the running loop so it
-    # proactively trips/resets the CircuitBreaker based on cloud endpoint health.
+    # Phase 7 (v2.3): attempt to start the self-healing watchdog. register()
+    # runs in a synchronous, loop-less context on this host, so start_watchdog()
+    # returns None here (no running loop) — that is expected and harmless. The
+    # real scheduling happens on the first llm_request_middleware call, which
+    # runs inside Hermes's live runtime loop (see schedule_watchdog_on_loop()).
     global _watchdog_task
     try:
         from . import watchdog as _watchdog_mod
@@ -830,6 +900,6 @@ def register(ctx) -> None:
             ),
         )
     except Exception as exc:  # watchdog is best-effort; never break registration
-        log.warning(f"hermes-routing: watchdog not started (non-fatal): {exc}")
+        log.warning(f"hermes-routing: watchdog not started in register() (non-fatal): {exc}")
 
     log.info("hermes-routing adapter registered (middleware + feedback hooks).")

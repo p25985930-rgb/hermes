@@ -69,7 +69,7 @@ from .telemetry import (
     create_telemetry_store,
 )
 
-__version__ = "3.0.0"
+__version__ = "3.3.0"
 
 __all__ = [
     # Contract (frozen)
