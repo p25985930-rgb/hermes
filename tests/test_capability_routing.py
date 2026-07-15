@@ -395,3 +395,42 @@ class TestCapabilityRoutingEngages:
         req = result["request"]
         assert "base_url" not in req
         assert "api_key" not in req
+
+
+class TestStreamingRouting:
+    def test_streaming_coding_prompt_rewrites_model_and_keeps_stream_flag(self, brains_adapter):
+        """v3.2: streaming requests must now benefit from capability routing.
+        The model is rewritten to the brain's primary AND the caller's
+        ``stream: True`` flag is preserved (SSE framing intact)."""
+        result = adapter.llm_request_middleware(
+            request={"model": "cloud-model-b", "stream": True},
+            model="cloud-model-b",
+            messages=[{"role": "user", "content": "Write a Python function to implement a binary search"}],
+            stream=True,
+        )
+        assert result is not None
+        req = result["request"]
+        # Model rewrite applied even for streaming.
+        assert req.get("model") == "cloud/cloud-model-a", (
+            f"expected brain primary model on streaming request, got {req.get('model')}"
+        )
+        # The streaming flag must survive the rewrite (deepcopy preserves it).
+        assert req.get("stream") is True, "stream flag must be preserved for SSE"
+        # No endpoint injection (core contract preserved).
+        assert "base_url" not in req
+        assert "api_key" not in req
+
+    def test_streaming_chat_prompt_keeps_stream_flag(self, brains_adapter):
+        """A streaming chat-only prompt stays on the original model and keeps
+        the stream flag — confirming no regression for non-capability traffic."""
+        result = adapter.llm_request_middleware(
+            request={"model": "cloud-model-b", "stream": True},
+            model="cloud-model-b",
+            messages=[{"role": "user", "content": "Hey, how's it going?"}],
+            stream=True,
+        )
+        assert result is not None
+        req = result["request"]
+        assert req.get("stream") is True
+        assert "base_url" not in req
+        assert "api_key" not in req

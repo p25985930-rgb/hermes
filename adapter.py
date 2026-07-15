@@ -253,40 +253,35 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         # False if the oracle returned a concrete model).
 
     if streaming:
-        # Streaming: skip the model rewrite but still consult the circuit
-        # breaker for the chosen provider and stash the decision so feedback
-        # hooks stay synchronized. This closes the live-path gap where the
-        # resilience layer was previously skipped for streaming.
-        _provider_for_stream = (request_raw.get("model") or kwargs.get("model") or _live_provider_key)
+        # Streaming now goes through the SAME capability/brain resolution and
+        # breaker-gated model rewrite as non-streaming requests.
+        #
+        # WHY THIS IS SAFE (v3.2 fix): the ``model`` is part of the *initial*
+        # HTTP POST JSON body, not the SSE stream itself. The stream only
+        # carries token ``delta`` chunks + ``finish_reason`` and never re-reads
+        # ``model``, so rewriting it at POST time cannot affect stream framing
+        # or delivery. The original V2.1 bypass was a defensive over-correction
+        # that skipped the model rewrite "to protect the SSE connection" — but
+        # the middleware only ever mutates ``model`` (it never injects
+        # ``base_url``/``api_key``, which would actually crash the call). Letting
+        # streaming fall through means interactive chats (/new) finally benefit
+        # from capability routing too, while the caller's ``stream: True`` flag
+        # is preserved by the deepcopy below.
         try:
             _cb_allow, _cb_reason = _require_router()._sync_cb.can_execute(_live_provider_key)
             if not _cb_allow:
                 log.warning(
                     f"[stream] circuit breaker OPEN for '{_live_provider_key}' "
-                    f"({_cb_reason}); streaming still proceeds (no rewrite) but "
-                    "resilience gate would have blocked a rewrite."
+                    f"({_cb_reason}); breaker gate below will skip the rewrite."
                 )
             else:
                 log.debug(f"[stream] circuit breaker CLOSED for '{_live_provider_key}'.")
         except Exception as exc:
             log.warning(f"[stream] breaker consult failed ({exc}); proceeding.")
-        # Stash a minimal decision so feedback hooks attribute correctly.
-        _decision_dict_stream = {
-            "provider": _live_provider_key,
-            "model": request_raw.get("model"),
-            "base_url": request_raw.get("base_url", ""),
-            "route": "chat",
-            "capability": None,
-        }
-        _cid_stream = (kwargs.get("api_request_id") or kwargs.get("task_id") or kwargs.get("turn_id"))
-        if _cid_stream:
-            _decisions[str(_cid_stream)] = _decision_dict_stream
-            _decision_times[str(_cid_stream)] = time.monotonic()
-            _reap_decisions()
-        else:
-            global _last_decision
-            _last_decision = _decision_dict_stream
-        return {"request": request_raw}
+        # No early return — fall through to the unified routing/rewrite path
+        # (classification -> capability/brain resolution -> breaker gate ->
+        # model rewrite -> decision stash). The deepcopy at line ~291 keeps the
+        # caller's request dict intact and preserves the ``stream`` flag.
 
     import copy
     request = copy.deepcopy(request_raw)
