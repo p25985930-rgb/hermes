@@ -313,10 +313,19 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         cls_cfg = plugin_for_cls._router.config.classification
 
         # Phase 1: weighted capability classification (multi-signal).
+        #
+        # IMPORTANT (v3.1 fix): ``classify_capabilities()`` returns a plain
+        # ``{capability_value: score}`` dict; the ``CapabilityVector`` helper
+        # (with the ``.top`` property) is a *separate* object. The prior code
+        # called ``cap_scores.get("top")`` on a dict, which always returned
+        # None — silently disabling the entire capability-routing branch. We
+        # now wrap the dict in a ``CapabilityVector`` and use its ``.top`` /
+        # ``.top_score()`` so the winning capability is actually selected.
         if cap_router is not None and cap_router.has_brains() and cls_cfg.enabled:
-            from .capabilities import classify_capabilities
+            from .capabilities import CapabilityVector, classify_capabilities
             cap_scores = classify_capabilities(messages)
-            capability = cap_scores.get("top") if hasattr(cap_scores, "top") else None
+            cap_vector = CapabilityVector(scores=cap_scores)
+            capability = cap_vector.top
             if capability is not None:
                 cap_decision = cap_router.resolve(
                     capability=capability,

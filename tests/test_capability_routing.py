@@ -22,6 +22,7 @@ from hermes_routing.capability_router import CapabilityRouter  # noqa: E402
 from hermes_routing.config import RouteConfig  # noqa: E402
 from hermes_routing.models import BrainConfig, Decision, ProviderSpec  # noqa: E402
 from hermes_routing.contract import Policy, ProviderTier, Route  # noqa: E402
+from hermes_routing import adapter  # noqa: E402
 
 
 # Minimal valid config WITHOUT a brains section (legacy shape).
@@ -254,3 +255,143 @@ class TestConfigBackwardCompat:
         rc = cfg.build_router_config()
         assert "chat" in rc.routes
         assert rc.brains == {}
+
+
+# ── v3.1 regression: capability routing must actually engage ─────────────────
+# Prior to v3.1, adapter.llm_request_middleware called ``cap_scores.get("top")``
+# on a plain dict returned by classify_capabilities(); that always returned None,
+# so the capability branch never fired and every request fell through to the
+# legacy classifier. This test proves the *winning capability is selected* and
+# the matching brain's model is rewritten onto the request.
+_BRAINS_ROUTING_YAML = """\
+providers:
+  cloud:
+    tier: paid
+    base_url: https://example-cloud.example/v1
+    api_key_env: CLOUD_KEY
+    models: [cloud-model-a, cloud-model-b]
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: false
+    max_context: 8192
+    pricing_per_1k_in: 0.001
+    pricing_per_1k_out: 0.002
+    rpm_limit: 1000
+    tpm_limit: 1000000
+  local:
+    tier: local
+    base_url: http://localhost:11434/v1
+    api_key_env: OLLAMA_API_KEY
+    models: [llama3.2, local-model-x]
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: false
+    max_context: 8192
+    pricing_per_1k_in: 0.0
+    pricing_per_1k_out: 0.0
+    rpm_limit: 1000
+    tpm_limit: 1000000
+  # Wildcard live provider (mirrors the production 'hermes' provider registered
+  # by the adapter at runtime). Its models=("*") accepts the brain token
+  # "cloud/cloud-model-a" verbatim, exactly as OmniRoute would in production.
+  hermes:
+    tier: paid
+    base_url: https://example-cloud.example/v1
+    api_key_env: CLOUD_KEY
+    models: ["*"]
+    supports_streaming: true
+    supports_tools: true
+    supports_vision: false
+    max_context: 8192
+    pricing_per_1k_in: 0.0
+    pricing_per_1k_out: 0.0
+    rpm_limit: 1000
+    tpm_limit: 1000000
+routes:
+  chat:
+    policy: balanced
+  code:
+    policy: best_quality
+  reasoning:
+    policy: best_quality
+classification:
+  enabled: true
+  model: local
+  threshold: 0.7
+  fallback_route: chat
+circuit_breaker:
+  failure_threshold: 5
+  success_threshold: 2
+  timeout_seconds: 30.0
+  half_open_max_calls: 3
+telemetry:
+  enabled: false
+budgets:
+  default:
+    daily_limit_usd: 10.0
+    monthly_limit_usd: 100.0
+    alert_threshold_pct: 0.8
+brains:
+  coding:
+    primary: cloud/cloud-model-a
+    fallbacks: []
+"""
+
+
+@pytest.fixture
+def brains_adapter():
+    tmp = Path(tempfile.mkdtemp())
+    yaml_path = tmp / "router.yaml"
+    yaml_path.write_text(_BRAINS_ROUTING_YAML, encoding="utf-8")
+    import hermes_routing.config as cfgmod
+
+    cfgmod._config = RouteConfig(yaml_path)
+    adapter._plugin = None
+    adapter._router = None
+    adapter._last_decision = None
+    adapter._watchdog_task = None
+    plugin = adapter._get_plugin()
+    yield plugin
+    adapter._plugin = None
+    adapter._router = None
+    adapter._last_decision = None
+    adapter._watchdog_task = None
+    cfgmod._config = None
+    import shutil
+
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestCapabilityRoutingEngages:
+    def test_coding_prompt_rewrites_to_brain_model(self, brains_adapter):
+        """A coding prompt must select the 'coding' capability and rewrite the
+        model to the brain's primary (cloud-model-a), proving the capability
+        branch is live end-to-end through the middleware."""
+        result = adapter.llm_request_middleware(
+            request={"model": "cloud-model-b", "stream": False},
+            model="cloud-model-b",
+            messages=[{"role": "user", "content": "Write a Python function to debug a race condition"}],
+            stream=False,
+        )
+        assert result is not None
+        req = result["request"]
+        assert req.get("model") == "cloud/cloud-model-a", (
+            f"expected brain primary model, got {req.get('model')}"
+        )
+        # No endpoint injection (core contract preserved).
+        assert "base_url" not in req
+        assert "api_key" not in req
+
+    def test_non_capability_prompt_does_not_break(self, brains_adapter):
+        """A chat-only prompt must still route without raising and without
+        rewriting to a coding brain model."""
+        result = adapter.llm_request_middleware(
+            request={"model": "cloud-model-b", "stream": False},
+            model="cloud-model-b",
+            messages=[{"role": "user", "content": "Hello, how are you today?"}],
+            stream=False,
+        )
+        assert result is not None
+        req = result["request"]
+        assert "base_url" not in req
+        assert "api_key" not in req

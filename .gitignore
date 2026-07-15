@@ -16,3 +16,6 @@ router.yaml
 # OS
 .DS_Store
 Thumbs.db
+
+# backup artifacts
+router.yaml.bak_*
