@@ -7,6 +7,7 @@ from __future__ import annotations
 from .adapter import register as register  # Hermes plugin entry point (register(ctx))
 from .capability_router import CapabilityRouter
 from .circuit_breaker import CircuitBreaker, CircuitBreakerState, SyncCircuitBreaker
+from .watchdog import Watchdog, start_watchdog
 from .classifier import ClassificationResult, Classifier
 from .config import RouteConfig, get_config, reload_config
 from .contract import (
@@ -68,7 +69,7 @@ from .telemetry import (
     create_telemetry_store,
 )
 
-__version__ = "1.1.0"
+__version__ = "2.3.0"
 
 __all__ = [
     # Contract (frozen)
@@ -113,6 +114,9 @@ __all__ = [
     "CircuitBreaker",
     "CircuitBreakerState",
     "SyncCircuitBreaker",
+    # Watchdog (Phase 7)
+    "Watchdog",
+    "start_watchdog",
     # Provider Gateway
     "ProviderGateway",
     "ProviderCallResult",

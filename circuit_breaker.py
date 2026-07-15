@@ -341,6 +341,22 @@ class CircuitBreaker:
             await self._save_state_async(state)
             log.info(f"Circuit breaker {provider}: MANUALLY RESET -> CLOSED")
 
+    async def async_force_open(self, provider: str, reason: str = "watchdog forced open") -> None:
+        """Proactively force the breaker OPEN regardless of live-traffic counts.
+
+        Phase 7 (v2.3): used by the health watchdog to trip the breaker when the
+        primary cloud endpoint is unreachable, so Hermes Core's reactive fallback
+        to the local llama-server engages. Additive — does not alter the existing
+        count-based/half-open transitions; it only *forces* OPEN.
+        """
+        async with self._lock:
+            state = self._get_cached_state(provider)
+            state.state = CircuitState.OPEN
+            state.last_failure = state.last_failure or time.time()
+            state.consecutive_failures = max(state.consecutive_failures, 1)
+            await self._save_state_async(state)
+            log.warning(f"Circuit breaker {provider}: WATCHDOG FORCED OPEN ({reason})")
+
     async def async_get_all_states(self) -> dict[str, CircuitBreakerState]:
         """Get all circuit breaker states (snapshot; not cached under lock)."""
 
@@ -434,3 +450,6 @@ class SyncCircuitBreaker:
 
     def reset(self, provider: str) -> None:
         self._run(self._cb.async_reset(provider))
+
+    def force_open(self, provider: str, reason: str = "watchdog forced open") -> None:
+        self._run(self._cb.async_force_open(provider, reason))

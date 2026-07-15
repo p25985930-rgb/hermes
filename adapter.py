@@ -66,6 +66,10 @@ _sync_telemetry: SyncTelemetry | None = None
 # for telemetry (PHASE 5). Set in the middleware at the request boundary.
 _last_request_ts: float = 0.0
 
+# Phase 7 (v2.3): handle to the self-healing watchdog background task, so it
+# can be cancelled on shutdown if needed. None until register() starts it.
+_watchdog_task: "asyncio.Task | None" = None
+
 
 def _reap_decisions(now: float | None = None) -> None:
     """Deterministic cleanup of the per-request decision map (PHASE 3.1, Issue 1).
@@ -773,5 +777,21 @@ def register(ctx) -> None:
     # Register circuit-breaker feedback hooks.
     ctx.register_hook("api_request_error", api_request_error_hook)
     ctx.register_hook("post_api_request", post_api_request_hook)
+
+    # Phase 7 (v2.3): start the self-healing watchdog on the running loop so it
+    # proactively trips/resets the CircuitBreaker based on cloud endpoint health.
+    global _watchdog_task
+    try:
+        from . import watchdog as _watchdog_mod
+
+        _watchdog_task = _watchdog_mod.start_watchdog(
+            _require_router().circuit_breaker,
+            provider_key=_live_provider_key,
+            endpoint=os.environ.get(
+                "HERMES_ROUTING_WATCHDOG_ENDPOINT", _watchdog_mod.DEFAULT_ENDPOINT
+            ),
+        )
+    except Exception as exc:  # watchdog is best-effort; never break registration
+        log.warning(f"hermes-routing: watchdog not started (non-fatal): {exc}")
 
     log.info("hermes-routing adapter registered (middleware + feedback hooks).")
