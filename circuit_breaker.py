@@ -4,8 +4,10 @@ hermes_routing/circuit_breaker.py — Async circuit breaker with SQLite persiste
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -387,51 +389,124 @@ class CircuitBreaker:
         pass
 
 
+# ── v3.5: single shared loop owner ────────────────────────────────────────────
+# The CircuitBreaker's asyncio.Lock must ALWAYS be bound to exactly ONE event
+# loop. On this host Hermes Core drives the plugin middleware from a
+# synchronous, loop-less context, and the v3.5 watchdog runs on its own
+# background thread/loop. If different callers each created their own loop, the
+# lock would be rebound across loops and raise "bound to a different loop"
+# RuntimeErrors. A single persistent LoopOwner (one daemon thread, one loop)
+# that EVERY synchronous breaker access submits to eliminates that hazard: the
+# lock is bound once, to the owner loop, for the whole process.
+class LoopOwner:
+    """Owns one persistent asyncio event loop on a background daemon thread.
+
+    Synchronous callers (the plugin adapter's feedback hooks, the v3.5
+    watchdog) submit coroutines via ``run(coro)``; the coroutine executes on
+    the owner loop and its result (or exception) is returned to the caller
+    thread. This is the canonical "drive an event loop from another thread"
+    pattern (``call_soon_threadsafe`` + a ``Future``), not ``run_until_complete``
+    from a foreign thread (which would conflict with the running loop).
+    """
+
+    _instance: "LoopOwner | None" = None
+    _instance_lock = threading.Lock()
+    _shutdown = False
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._started = threading.Event()
+        self._start_lock = threading.Lock()
+
+    @classmethod
+    def instance(cls) -> "LoopOwner":
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    def ensure_started(self) -> None:
+        """Start the owner thread/loop if not already running (idempotent)."""
+        if self._shutdown:
+            return
+        with self._start_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._thread_main,
+                name="hermes-routing-loopowner",
+                daemon=True,
+            )
+            self._thread.start()
+            self._started.wait(timeout=5.0)
+
+    def _thread_main(self) -> None:
+        try:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            self._started.set()
+            self._loop.run_forever()
+        except Exception as exc:  # pragma: no cover - defensive
+            log.error(f"LoopOwner loop crashed: {exc!r}", exc_info=True)
+        finally:
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.close()
+            self._loop = None
+
+    def run(self, coro: Any) -> Any:
+        """Submit ``coro`` to the owner loop and return its result (blocking)."""
+        self.ensure_started()
+        if self._loop is None or self._loop.is_closed():
+            raise RuntimeError("LoopOwner loop is not available")
+        fut: "concurrent.futures.Future[Any]" = concurrent.futures.Future()
+
+        def _on_done(task: asyncio.Future) -> None:
+            if task.exception() is not None:
+                fut.set_exception(task.exception())
+            else:
+                fut.set_result(task.result())
+
+        def _submit() -> None:
+            task = self._loop.create_task(coro)
+            task.add_done_callback(_on_done)
+
+        self._loop.call_soon_threadsafe(_submit)
+        return fut.result()
+
+    def call_soon(self, fn: Callable[[], None]) -> None:
+        """Schedule ``fn`` to run on the owner loop (fire-and-forget)."""
+        self.ensure_started()
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(fn)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Stop the owner loop and join its thread (best-effort)."""
+        LoopOwner._shutdown = True
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+
+
 # Synchronous wrappers for convenience
 class SyncCircuitBreaker:
-    """Synchronous wrapper for non-async contexts."""
+    """Synchronous wrapper for non-async contexts.
+
+    v3.5: all breaker access is funnelled through the single shared
+    ``LoopOwner`` loop so the breaker's ``asyncio.Lock`` is bound to exactly
+    one loop for the whole process (see ``LoopOwner``). This replaces the old
+    per-call ``new_event_loop()`` behaviour that could split the lock across
+    loops once the v3.5 watchdog began running on its own thread.
+    """
 
     def __init__(self, circuit_breaker: CircuitBreaker):
         self._cb = circuit_breaker
-        self._loop = None
 
     def _run(self, coro: Any) -> Any:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is None:
-            # No running loop: safe to drive the coroutine directly.
-            new_loop = asyncio.new_event_loop()
-            try:
-                return new_loop.run_until_complete(coro)
-            finally:
-                new_loop.close()
-        # A loop is already running (e.g. we are inside the agent's async
-        # request path). We cannot call run_until_complete on it, so we run
-        # the coroutine in a dedicated worker thread with its own loop. The
-        # circuit breaker's state is in-memory + SQLite, so crossing a thread
-        # boundary here is safe.
-        import concurrent.futures
-
-        result: list[Any] = []
-        exc: list[BaseException] = []
-
-        def _worker() -> None:
-            t_loop = asyncio.new_event_loop()
-            try:
-                result.append(t_loop.run_until_complete(coro))
-            except BaseException as e:  # noqa: BLE001 - propagate to caller
-                exc.append(e)
-            finally:
-                t_loop.close()
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            fut = ex.submit(_worker)
-            fut.result()
-        if exc:
-            raise exc[0]
-        return result[0]
+        return LoopOwner.instance().run(coro)
 
     def get_health(self, provider: str) -> ProviderHealth:
         return self._run(self._cb.async_get_health(provider))

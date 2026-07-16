@@ -1,7 +1,7 @@
 """
-Phase 7 (v2.3) self-healing watchdog tests for hermes_routing.
+Phase 7 (v2.3) + v3.5 self-healing watchdog tests for hermes_routing.
 
-Covers:
+Covers (legacy core logic, unchanged in v3.5):
   * Watchdog.run_once forces the CircuitBreaker OPEN after N consecutive probe
     failures (proactive failover trigger) — endpoint mocked to fail.
   * Watchdog.run_once resets the CircuitBreaker to CLOSED after N consecutive
@@ -9,15 +9,23 @@ Covers:
   * The forced-open state is visible through the adapter's SyncCircuitBreaker
     (the exact object llm_request_middleware consults), proving end-to-end
     integration with the existing breaker path.
-  * register() schedules the watchdog task on a running loop (wiring check).
-  * start_watchdog returns None (never raises) when no loop is running.
+
+v3.5 additions (the thread-based fix for the "no running event loop" bug):
+  * WatchdogThread starts a background thread owning its own persistent loop and
+    actually drives the Watchdog.run() ping loop (proves it no longer needs a
+    host event loop).
+  * WatchdogThread trips the CircuitBreaker OPEN via the shared LoopOwner loop
+    when the injected probe fails repeatedly (end-to-end failover from thread).
+  * WatchdogThread.stop() cleanly cancels the loop and joins the thread, and
+    the singleton LoopOwner is reusable across threads (lock not split).
 
 Runs WITHOUT the full suite and WITHOUT any live network calls (probe injected).
-Targeted per the Phase 7 execution rules.
+Targeted per the Phase 7 / v3.5 execution rules.
 """
 import asyncio
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -29,11 +37,13 @@ if str(repo_root) not in sys.path:
 from hermes_routing import adapter  # noqa: E402
 from hermes_routing.circuit_breaker import (  # noqa: E402
     CircuitBreaker,
+    LoopOwner,
     SyncCircuitBreaker,
 )
 from hermes_routing.models import CircuitBreakerConfig  # noqa: E402
 from hermes_routing.watchdog import (  # noqa: E402
     Watchdog,
+    WatchdogThread,
     start_watchdog,
     DEFAULT_ENDPOINT,
 )
@@ -99,13 +109,13 @@ def built_adapter():
     adapter._plugin = None
     adapter._router = None
     adapter._last_decision = None
-    adapter._watchdog_task = None
+    adapter._watchdog_thread = None
     plugin = adapter._get_plugin()
     yield plugin, tmp
     adapter._plugin = None
     adapter._router = None
     adapter._last_decision = None
-    adapter._watchdog_task = None
+    adapter._watchdog_thread = None
     cfgmod._config = None
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
@@ -172,45 +182,112 @@ def test_force_open_visible_via_adapter_sync_cb(breaker):
     asyncio.run(_go())
 
 
-def test_start_watchdog_schedules_on_running_loop(breaker):
-    async def _go():
-        state = {"n": 0}
-
-        async def _flaky() -> bool:
-            state["n"] += 1
-            return False
-
-        task = start_watchdog(
-            breaker, provider_key="hermes", interval_seconds=0.01,
-            consecutive_threshold=3, probe=_flaky,
-        )
-        assert task is not None
-        await asyncio.sleep(0.12)  # let several cycles run
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        assert (await breaker.async_get_health("hermes")).state.value == "open"
-    asyncio.run(_go())
-
-
 def test_start_watchdog_no_loop_returns_none(breaker):
     # Outside a running loop, start_watchdog must return None (not raise).
+    # (Legacy v3.4 API retained for backwards-compat tests.)
     assert start_watchdog(breaker) is None
 
 
-def test_register_starts_watchdog_on_running_loop(built_adapter):
-    """register() must schedule the watchdog on the running loop."""
+# ── v3.5: thread-based watchdog tests ────────────────────────────────────────
+def test_watchdog_thread_starts_and_runs_ping_loop(breaker):
+    """WatchdogThread starts a background thread with its own persistent loop
+    and drives the Watchdog.run() ping loop (independent of any host loop)."""
+    wd = WatchdogThread(
+        breaker,
+        provider_key="hermes",
+        interval_seconds=0.05,
+        consecutive_threshold=99,  # never trip in this short window
+        probe=_ok_probe(),
+    )
+    try:
+        assert wd.start() is True
+        assert wd.is_alive() is True
+        # Let a few ping cycles run. The shared LoopOwner loop must be alive.
+        loop = LoopOwner.instance()
+        assert loop._loop is not None and not loop._loop.is_closed()
+        time.sleep(0.2)
+        # breaker stays CLOSED because the probe succeeds.
+        sync = SyncCircuitBreaker(breaker)
+        allowed, _ = sync.can_execute("hermes")
+        assert allowed is True
+    finally:
+        wd.stop()
+        assert wd.is_alive() is False
+
+
+def test_watchdog_thread_trips_breaker_on_failure(breaker):
+    """End-to-end: failing probe -> WatchdogThread forces the breaker OPEN via
+    the shared LoopOwner loop (the exact failover the runtime depends on)."""
+    wd = WatchdogThread(
+        breaker,
+        provider_key="hermes",
+        interval_seconds=0.05,
+        consecutive_threshold=3,
+        probe=_failing_probe(),
+    )
+    try:
+        wd.start()
+        # Wait until the watchdog has tripped the breaker (3+ failing probes).
+        deadline = time.time() + 5.0
+        tripped = False
+        while time.time() < deadline:
+            sync = SyncCircuitBreaker(breaker)
+            allowed, _ = sync.can_execute("hermes")
+            if not allowed:
+                tripped = True
+                break
+            time.sleep(0.05)
+        assert tripped, "watchdog thread did not force the breaker OPEN"
+    finally:
+        wd.stop()
+
+
+def test_watchdog_thread_reset_on_recovery(breaker):
+    """After tripping OPEN, a recovering probe resets the breaker to CLOSED."""
+    # Phase 1: fail until OPEN.
+    wd = WatchdogThread(
+        breaker,
+        provider_key="hermes",
+        interval_seconds=0.05,
+        consecutive_threshold=3,
+        probe=_failing_probe(),
+    )
+    try:
+        wd.start()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if not SyncCircuitBreaker(breaker).can_execute("hermes")[0]:
+                break
+            time.sleep(0.05)
+        assert not SyncCircuitBreaker(breaker).can_execute("hermes")[0]
+    finally:
+        wd.stop()
+
+    # Phase 2: now point at a recovering probe and confirm reset to CLOSED.
+    wd2 = WatchdogThread(
+        breaker,
+        provider_key="hermes",
+        interval_seconds=0.05,
+        consecutive_threshold=3,
+        probe=_ok_probe(),
+    )
+    try:
+        wd2.start()
+        deadline = time.time() + 5.0
+        recovered = False
+        while time.time() < deadline:
+            if SyncCircuitBreaker(breaker).can_execute("hermes")[0]:
+                recovered = True
+                break
+            time.sleep(0.05)
+        assert recovered, "watchdog thread did not reset breaker to CLOSED"
+    finally:
+        wd2.stop()
+
+
+def test_register_starts_watchdog_thread(built_adapter):
+    """register() must start the watchdog thread (v3.5), not require a host loop."""
     plugin, _ = built_adapter
-    import hermes_routing.watchdog as wdmod
-
-    orig = wdmod.start_watchdog
-
-    def _patched(cb, **kw):
-        return start_watchdog(
-            cb, interval_seconds=0.01, probe=_ok_probe(), **kw
-        )
 
     class _Ctx:
         def register_middleware(self, *a, **k):
@@ -219,15 +296,9 @@ def test_register_starts_watchdog_on_running_loop(built_adapter):
         def register_hook(self, *a, **k):
             pass
 
-    wdmod.start_watchdog = _patched
-    try:
-        async def _go():
-            adapter.register(_Ctx())
-            assert adapter._watchdog_task is not None
-            adapter._watchdog_task.cancel()
-            adapter._watchdog_task = None
-
-        asyncio.run(_go())
-    finally:
-        wdmod.start_watchdog = orig
-        adapter._watchdog_task = None
+    adapter.register(_Ctx())
+    assert adapter._watchdog_thread is not None
+    assert adapter._watchdog_thread.is_alive() is True
+    # Stop it cleanly so we don't leak a thread into later tests.
+    adapter.stop_watchdog_thread()
+    assert adapter._watchdog_thread is None

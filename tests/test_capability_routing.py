@@ -349,13 +349,13 @@ def brains_adapter():
     adapter._plugin = None
     adapter._router = None
     adapter._last_decision = None
-    adapter._watchdog_task = None
+    adapter._watchdog_thread = None
     plugin = adapter._get_plugin()
     yield plugin
     adapter._plugin = None
     adapter._router = None
     adapter._last_decision = None
-    adapter._watchdog_task = None
+    adapter._watchdog_thread = None
     cfgmod._config = None
     import shutil
 

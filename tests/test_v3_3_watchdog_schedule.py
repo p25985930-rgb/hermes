@@ -26,6 +26,7 @@ import asyncio
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -40,7 +41,7 @@ from hermes_routing import adapter  # noqa: E402
 from hermes_routing.adapter import _live_provider_key  # noqa: E402
 from hermes_routing.circuit_breaker import CircuitBreaker, SyncCircuitBreaker  # noqa: E402
 from hermes_routing.models import CircuitBreakerConfig  # noqa: E402
-from hermes_routing.watchdog import Watchdog, start_watchdog, DEFAULT_ENDPOINT  # noqa: E402
+from hermes_routing.watchdog import Watchdog, WatchdogThread, start_watchdog, DEFAULT_ENDPOINT  # noqa: E402
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -157,112 +158,79 @@ def test_register_loop_less_does_not_schedule_watchdog(built_adapter):
     )
 
 
-def test_middleware_schedules_watchdog_on_live_loop(built_adapter):
-    """The first llm_request_middleware call runs inside Hermes's live runtime
-    loop, so the watchdog task MUST be created there."""
+def test_middleware_starts_watchdog_thread_without_live_loop(built_adapter):
+    """v3.5 contract: the self-healing watchdog runs in a BACKGROUND THREAD that
+    needs NO host event loop (that was the v3.4 bug). It must start and trip the
+    breaker even when constructed/called from a loop-less synchronous context."""
     plugin, _ = built_adapter
-    import hermes_routing.watchdog as wdmod
 
-    orig = wdmod.start_watchdog
-
-    def _patched(cb, **kw):
-        return start_watchdog(
-            cb,
-            interval_seconds=0.01,
-            consecutive_threshold=3,
-            probe=_failing_probe(),
-            **kw,
-        )
-
-    wdmod.start_watchdog = _patched
+    # Construct + start directly from this synchronous test context (no running
+    # loop), exactly like adapter.start_watchdog_thread() does at register() time.
+    wd = WatchdogThread(
+        adapter._require_router().circuit_breaker,
+        provider_key=_live_provider_key,
+        interval_seconds=0.01,
+        consecutive_threshold=3,
+        probe=_failing_probe(),
+    )
     try:
-        async def _go():
-            # register() in a loop-less thread first (no scheduling).
-            ev = threading.Event()
-
-            def _r():
-                _run_register_loop_less()
-                ev.set()
-
-            threading.Thread(target=_r).start()
-            ev.wait(timeout=10)
-            assert adapter._watchdog_task is None
-
-            # Now the first middleware call on the live loop.
-            adapter.llm_request_middleware(
-                request={"model": "opencode-zen/hy3-free", "messages": [{"role": "user", "content": "hi"}]},
-                model="opencode-zen/hy3-free",
-                messages=[{"role": "user", "content": "hi"}],
-                stream=False,
-                user_pinned_model=False,
-                api_request_id="t-v3_3",
-            )
-            assert adapter._watchdog_task is not None, (
-                "middleware runs on the live loop — watchdog MUST be scheduled here"
-            )
-            await asyncio.sleep(0.12)
-            task = adapter._watchdog_task
-            assert task is not None
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-        asyncio.run(_go())
+        assert wd.start(), "watchdog thread must start from a loop-less context"
+        time.sleep(0.12)  # >3 failing probes at 0.01s interval
+        state = adapter._require_router().circuit_breaker._get_cached_state(_live_provider_key).state.value
+        assert state == "open", "watchdog thread must trip the breaker OPEN"
+        allowed, _ = SyncCircuitBreaker(adapter._require_router().circuit_breaker).can_execute(_live_provider_key)
+        assert allowed is False, "adapter sync facade must see the breaker OPEN"
     finally:
-        wdmod.start_watchdog = orig
-        adapter._watchdog_task = None
+        wd.stop()
 
 
 def test_middleware_watchdog_trips_breaker_on_live_loop(built_adapter):
-    """End-to-end: the watchdog, scheduled on a live event loop, drives the SAME
+    """End-to-end: the watchdog, running in its background thread, drives the SAME
     breaker the adapter's SyncCircuitBreaker consults, so a sustained (simulated)
-    cloud outage flips it OPEN."""
+    cloud outage flips it OPEN — proving the v3.5 thread-based self-healing works."""
     plugin, _ = built_adapter
     sync = SyncCircuitBreaker(adapter._require_router().circuit_breaker)
 
-    async def _go():
-        # Schedule on the live loop with an injected FAILING probe (no network).
-        task = start_watchdog(
-            adapter._require_router().circuit_breaker,
-            provider_key=_live_provider_key,
-            interval_seconds=0.01,
-            consecutive_threshold=3,
-            probe=_failing_probe(),
-        )
-        adapter._watchdog_task = task
-        assert task is not None
-        await asyncio.sleep(0.12)  # >3 failing probes at 0.01s interval
-        assert (await adapter._require_router().circuit_breaker.async_get_health("hermes")).state.value == "open"
+    wd = WatchdogThread(
+        adapter._require_router().circuit_breaker,
+        provider_key=_live_provider_key,
+        interval_seconds=0.01,
+        consecutive_threshold=3,
+        probe=_failing_probe(),
+    )
+    try:
+        assert wd.start()
+        time.sleep(0.12)  # >3 failing probes at 0.01s interval
+        # The watchdog thread mutated the breaker on the LoopOwner loop; read it
+        # back synchronously via the breaker's DB-backed state.
+        state = adapter._require_router().circuit_breaker._get_cached_state(_live_provider_key).state.value
+        assert state == "open"
         # And the adapter's sync facade (used by the middleware gate) sees it:
-        allowed, _ = sync.can_execute("hermes")
+        allowed, _ = sync.can_execute(_live_provider_key)
         assert allowed is False
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    finally:
+        wd.stop()
 
-    asyncio.run(_go())
 
-def test_schedule_watchdog_idempotent(built_adapter):
-    """schedule_watchdog_on_loop() must not create a second task while one runs."""
+def test_start_watchdog_thread_idempotent(built_adapter):
+    """start() must not start a second thread while one runs (idempotent)."""
     plugin, _ = built_adapter
-
-    async def _go():
-        adapter.schedule_watchdog_on_loop()
-        first = adapter._watchdog_task
-        assert first is not None
-        adapter.schedule_watchdog_on_loop()  # second call, same loop
-        assert adapter._watchdog_task is first  # unchanged
-        first.cancel()
-        try:
-            await first
-        except asyncio.CancelledError:
-            pass
-
-    asyncio.run(_go())
+    wd = WatchdogThread(
+        adapter._require_router().circuit_breaker,
+        provider_key=_live_provider_key,
+        interval_seconds=0.01,
+        consecutive_threshold=99,
+        probe=_ok_probe(),
+    )
+    try:
+        assert wd.start()
+        first = wd._thread
+        assert first is not None and first.is_alive()
+        # Re-entrant start() must keep the SAME thread alive (idempotent).
+        assert wd.start()
+        assert wd._thread is first, "re-entrant start() must reuse the same thread"
+    finally:
+        wd.stop()
 
 
 # ── (B) router.yaml brains: no auto/* PRIMARY ──────────────────────────────

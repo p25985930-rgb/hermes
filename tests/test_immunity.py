@@ -347,24 +347,45 @@ async def test_middleware_no_metadata_leak():
 
 @pytest.mark.asyncio
 async def test_streaming_bypass_unchanged():
-    """Streaming requests must bypass routing and return the request unchanged."""
-    req = {"model": "llama3.2", "stream": True, "messages": [{"role": "user", "content": "x"}]}
-    out = adapter.llm_request_middleware(
-        request=req, model="llama3.2", messages=req["messages"], tools=None, stream=True
-    )
-    assert out == {"request": req}
-    assert "_routed_by_plugin" not in out["request"]
+    """Streaming requests must bypass routing and return the request unchanged.
+
+    Mirrors production: the adapter is fully initialized (router + live
+    provider registered) before the middleware runs, so the V2.1 streaming
+    path reaches its bypass branch instead of the unregistered fail-safe.
+    """
+    plugin, tmp, cfgmod = _build_real_adapter()
+    try:
+        adapter._register_live_provider("llama3.2", "http://localhost:11434/v1", "")
+        req = {"model": "llama3.2", "stream": True, "messages": [{"role": "user", "content": "x"}]}
+        out = adapter.llm_request_middleware(
+            request=req, model="llama3.2", messages=req["messages"], tools=None, stream=True
+        )
+        assert out == {"request": req}
+        assert "_routed_by_plugin" not in out["request"]
+    finally:
+        adapter.stop_watchdog_thread()
+        _teardown_adapter(cfgmod)
 
 
 @pytest.mark.asyncio
 async def test_auto_model_bypass_unchanged():
-    """Auto-model requests (model contains 'auto') must bypass routing unchanged."""
-    req = {"model": "opencode-zen/auto-free", "messages": [{"role": "user", "content": "x"}]}
-    out = adapter.llm_request_middleware(
-        request=req, model="opencode-zen/auto-free", messages=req["messages"], tools=None, stream=False
-    )
-    assert out == {"request": req}
-    assert "_routed_by_plugin" not in out["request"]
+    """Auto-model requests (model contains 'auto') must bypass routing unchanged.
+
+    Mirrors production: adapter initialized (router + live provider) so the
+    auto-model branch resolves and returns the request unchanged.
+    """
+    plugin, tmp, cfgmod = _build_real_adapter()
+    try:
+        adapter._register_live_provider("opencode-zen/auto-free", "http://localhost:20128/v1", "")
+        req = {"model": "opencode-zen/auto-free", "messages": [{"role": "user", "content": "x"}]}
+        out = adapter.llm_request_middleware(
+            request=req, model="opencode-zen/auto-free", messages=req["messages"], tools=None, stream=False
+        )
+        assert out == {"request": req}
+        assert "_routed_by_plugin" not in out["request"]
+    finally:
+        adapter.stop_watchdog_thread()
+        _teardown_adapter(cfgmod)
 
 
 # ── Fail-open passthrough ────────────────────────────────────────────────────

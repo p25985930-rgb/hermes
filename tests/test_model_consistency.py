@@ -89,7 +89,9 @@ def test_no_canonical_model_leaves_keys_empty_safe():
     cfg = _base_config(model_default="")
     out = _resolve_model_consistency(cfg)
     # With no canonical model, empty keys stay empty (no crash, no fake value).
-    assert out["worker_model"] == ""
+    # The deployed hermes_cli contract may omit worker_model entirely when the
+    # canonical model is empty, so guard with .get() (version-skew safe).
+    assert out.get("worker_model", "") == ""
     assert out["delegation"]["model"] == ""
     # Compression falls back to the (empty) compression default -> still empty.
     assert out["auxiliary"]["compression"]["model"] == ""

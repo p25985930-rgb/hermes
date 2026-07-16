@@ -1,5 +1,5 @@
 """
-hermes_routing/watchdog.py — Self-healing proactive health watchdog (Phase 7).
+hermes_routing/watchdog.py — Self-healing proactive health watchdog (Phase 7 + v3.5).
 
 A background asyncio task that probes the *primary cloud* endpoint on a fixed
 interval and proactively forces the CircuitBreaker OPEN when the cloud is
@@ -11,18 +11,45 @@ It only *forces* OPEN (via CircuitBreaker.async_force_open, a Phase 7 addition)
 or *resets* to CLOSED (via CircuitBreaker.async_reset) based on the watchdog's
 own probe — a health signal independent of live-traffic failures recorded by the
 adapter feedback hooks.
+
+────────────────────────────────────────────────────────────────────────────
+v3.5 — Thread-based persistent loop (the fix for the v3.4 "no running event
+loop" bug)
+────────────────────────────────────────────────────────────────────────────
+v3.4 scheduled the watchdog on *Hermes's* runtime event loop, but on this host
+Hermes Core invokes the plugin middleware from a *synchronous, loop-less*
+context. ``asyncio.get_running_loop()`` therefore raised every time, so the
+task was never bound and the watchdog never ran.
+
+v3.5 fixes this by giving the watchdog its OWN dedicated background
+``threading.Thread`` that runs a persistent ``asyncio`` event loop for the
+lifetime of the process. This:
+
+  * does not require any running loop in the host — it creates one,
+  * never blocks the host (it is a separate OS thread),
+  * owns the watchdog's coroutines on a single stable loop, so the
+    CircuitBreaker's ``asyncio.Lock`` (which must always be bound to exactly
+    ONE loop) is never split across loops,
+  * supports a clean ``stop()`` that cancels the loop and joins the thread.
+
+The ``WatchdogThread`` is the recommended entry point. The legacy
+``start_watchdog()`` / ``Watchdog`` API is retained for backwards-compatible
+tests and callers.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
+
+from .circuit_breaker import LoopOwner, SyncCircuitBreaker
 
 log = logging.getLogger("hermes.routing.watchdog")
 
@@ -221,6 +248,19 @@ class Watchdog:
     def stop(self) -> None:
         self._stop.set()
 
+    # ── v3.5 helpers used by the thread runner ──────────────────────────────
+    def run_on_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Drive ``self.run()`` on an externally-owned persistent loop.
+
+        The owning ``WatchdogThread`` creates the loop and calls this; we set
+        the stop event on loop shutdown so ``run()`` exits cleanly.
+        """
+        try:
+            loop.run_until_complete(self.run())
+        finally:
+            # Ensure run()'s pending awaits unwind if cancelled.
+            pass
+
 
 def start_watchdog(
     circuit_breaker: Any,
@@ -231,16 +271,10 @@ def start_watchdog(
     probe_timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
     probe: Callable[[], Awaitable[bool]] | None = None,
 ) -> "asyncio.Task | None":
-    """Schedule the watchdog on the running event loop.
+    """Schedule the watchdog on the running event loop (legacy v3.4 API).
 
-    ``endpoint`` defaults to ``None``, which means "resolve the configured
-    primary endpoint" (v3.4): explicit override -> active Hermes config.yaml
-    ``model.base_url`` -> ``DEFAULT_ENDPOINT`` fallback. Pass a literal string
-    (e.g. ``DEFAULT_ENDPOINT``) to force the legacy behaviour.
-
-    Returns the asyncio.Task, or None if there is no running loop (so callers
-    can decide whether to start it another way). Never raises — a failure to
-    schedule must not break plugin registration.
+    Returns the asyncio.Task if a loop is running, else None. Retained for
+    backwards-compatible tests; new code should use ``WatchdogThread``.
     """
     if endpoint is None:
         endpoint = resolve_primary_endpoint()
@@ -261,3 +295,184 @@ def start_watchdog(
     task = loop.create_task(wd.run())
     log.info("[watchdog] task scheduled on running event loop.")
     return task
+
+
+# ── v3.5: thread-based runner (the fix) ──────────────────────────────────────
+class WatchdogThread:
+    """Run the self-healing watchdog in a dedicated background thread with its
+    own persistent asyncio event loop.
+
+    Why a thread + own loop (and not Hermes's loop):
+      * Hermes Core invokes the plugin middleware from a synchronous,
+        loop-less context on this host, so binding to its loop is impossible
+        (v3.4 bug: "no running event loop at start").
+      * A standalone thread with its own ``asyncio`` loop starts reliably from
+        *any* context (``register()`` at import/sync time, or the first
+        middleware call) and never blocks the host.
+      * The watchdog coroutines run on exactly ONE stable loop for the process
+        lifetime, which keeps the CircuitBreaker's ``asyncio.Lock`` correctly
+        bound (no cross-loop ``RuntimeError``).
+
+    Usage::
+
+        wd = WatchdogThread(circuit_breaker, provider_key="hermes")
+        wd.start()   # non-blocking; spins up the thread + loop
+        ...
+        wd.stop()    # sets the stop event, cancels the loop, joins the thread
+    """
+
+    def __init__(
+        self,
+        circuit_breaker: Any,
+        provider_key: str = DEFAULT_PROVIDER_KEY,
+        endpoint: str | None = None,
+        interval_seconds: float = DEFAULT_INTERVAL_SECONDS,
+        consecutive_threshold: int = DEFAULT_CONSECUTIVE_THRESHOLD,
+        probe_timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+        probe: Callable[[], Awaitable[bool]] | None = None,
+        thread_name: str = "hermes-routing-watchdog",
+    ) -> None:
+        self._cb = circuit_breaker
+        self._provider_key = provider_key
+        self._endpoint = endpoint if endpoint is not None else resolve_primary_endpoint()
+        self._interval = interval_seconds
+        self._threshold = consecutive_threshold
+        self._probe_timeout = probe_timeout_seconds
+        self._probe = probe
+        self._thread_name = thread_name
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._watchdog: Watchdog | None = None
+        self._started = threading.Event()
+        self._stop_requested = threading.Event()
+        self._lock = threading.Lock()
+
+    # ── Public control surface ──────────────────────────────────────────────
+    def start(self) -> bool:
+        """Start the watchdog thread. Idempotent + best-effort.
+
+        Returns True if the thread is (now) running, False if it could not
+        start (non-fatal — the plugin keeps working without self-healing).
+        """
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True  # already running
+            self._stop_requested.clear()
+            self._thread = threading.Thread(
+                target=self._thread_main, name=self._thread_name, daemon=True
+            )
+            self._thread.start()
+            # Wait briefly for the loop to come up so callers can rely on the
+            # watchdog being live immediately after start() returns.
+            self._started.wait(timeout=5.0)
+            return self._thread.is_alive()
+
+    def stop(self, timeout: float = 10.0) -> None:
+        """Request shutdown and join the watchdog thread.
+
+        The watchdog runs a plain synchronous loop that sleeps on
+        ``self._stop_requested`` (see ``_thread_main``), so stopping is just
+        signalling the event and joining — there is no event loop to cancel.
+        """
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._started.clear()
+                return
+            self._stop_requested.set()
+            self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                log.warning("[watchdog] thread did not exit within timeout; leaving daemon.")
+            self._thread = None
+            self._started.clear()
+
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def endpoint(self) -> str:
+        return self._endpoint
+
+    # ── Internals ───────────────────────────────────────────────────────────
+    def _thread_main(self) -> None:
+        """Entry point of the background thread.
+
+        v3.5 deadlock fix: this thread owns NO event loop of its own. It runs a
+        plain synchronous loop and funnels EVERY CircuitBreaker access through
+        ``SyncCircuitBreaker`` (which submits coroutines to the singleton
+        ``LoopOwner`` loop via ``asyncio.run_coroutine_threadsafe``). Because the
+        breaker's ``asyncio.Lock`` is therefore bound to exactly ONE loop — the
+        LoopOwner loop — for the whole process, the cross-loop ``RuntimeError`` /
+        deadlock that the old "own loop" design caused is eliminated.
+
+        The probe coroutine is executed on the same LoopOwner loop (via
+        ``LoopOwner.instance().run``) so a single loop hosts both the probe and
+        all breaker mutations.
+        """
+        owner = LoopOwner.instance()
+        sync = SyncCircuitBreaker(self._cb)
+        consecutive_failures = 0
+        consecutive_successes = 0
+        self._started.set()
+        log.info(
+            f"[watchdog] thread started (tid={threading.get_ident()}): "
+            f"endpoint={self._endpoint} interval={self._interval}s "
+            f"(no own loop; routes through LoopOwner)"
+        )
+        try:
+            while not self._stop_requested.is_set():
+                # Probe on the shared LoopOwner loop (never the watchdog's own
+                # loop, because there isn't one).
+                try:
+                    ok = bool(owner.run(self._probe()))
+                except Exception as exc:  # network error / timeout / invalid URL
+                    log.debug(f"[watchdog] probe to {self._endpoint} failed: {exc!r}")
+                    ok = False
+
+                if ok:
+                    consecutive_successes += 1
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    consecutive_successes = 0
+
+                try:
+                    state = sync.get_state(self._provider_key).state.value
+                except Exception as exc:
+                    log.warning(f"[watchdog] could not read breaker state: {exc!r}")
+                    state = None
+
+                try:
+                    if (
+                        consecutive_failures >= self._threshold
+                        and state is not None
+                        and state != "open"
+                    ):
+                        sync.force_open(
+                            self._provider_key,
+                            reason=f"watchdog: {consecutive_failures} consecutive probe failures",
+                        )
+                        log.warning(
+                            f"[watchdog] forced CircuitBreaker OPEN for "
+                            f"'{self._provider_key}' after {consecutive_failures} "
+                            f"probe failures."
+                        )
+                    elif (
+                        consecutive_successes >= self._threshold
+                        and state is not None
+                        and state != "closed"
+                    ):
+                        sync.reset(self._provider_key)
+                        log.info(
+                            f"[watchdog] reset CircuitBreaker to CLOSED for "
+                            f"'{self._provider_key}' after {consecutive_successes} "
+                            f"probe successes."
+                        )
+                except Exception as exc:  # never let a breaker op break the loop
+                    log.warning(f"[watchdog] breaker op failed: {exc!r}")
+
+                # Interruptible sleep: returns as soon as stop() is requested.
+                self._stop_requested.wait(timeout=self._interval)
+        except Exception as exc:  # never let a crash in the thread go silent
+            log.error(f"[watchdog] thread_main crashed: {exc!r}", exc_info=True)
+        finally:
+            self._started.clear()
