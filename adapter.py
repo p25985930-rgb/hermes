@@ -176,6 +176,98 @@ def _register_live_provider(model: str, base_url: str, api_key_env: str = "") ->
     log.info(f"Registered live provider '{_live_provider_key}' -> {base_url} model={model}")
 
 
+def _read_hermes_live_config() -> tuple[str, str, str]:
+    """Best-effort read of the live Hermes runtime model + base_url.
+
+    Used to register the live provider when the explicit
+    ``HERMES_ROUTING_LIVE_*`` env vars are absent — e.g. in a fresh ``-z`` /
+    cron subprocess where ``register()`` ran but the env was not propagated.
+    Falls back to empty strings (caller degrades gracefully to a PAID
+    pass-through tier). Never raises.
+    """
+    model = ""
+    base_url = ""
+    key_env = ""
+    try:
+        # HERMES_HOME is the authoritative active config dir (verified:
+        # get_hermes_home()/config.yaml). Respect an override if present.
+        home = os.environ.get("HERMES_HOME") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Local", "hermes"
+        )
+        cfg_path = os.environ.get("HERMES_CONFIG_PATH") or os.path.join(home, "config.yaml")
+        if not os.path.exists(cfg_path):
+            return model, base_url, key_env
+        import yaml  # local import: only needed on the registration path
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+        # Nested model block: model: { default: ..., base_url: ... }
+        mblock = data.get("model") or {}
+        if isinstance(mblock, dict):
+            model = mblock.get("default") or ""
+            base_url = mblock.get("base_url") or ""
+        # Top-level fallbacks (some layouts keep base_url at root)
+        if not base_url:
+            base_url = data.get("base_url") or ""
+        # Custom/OmniRoute providers often need no key; HERMES_LOCAL_KEY is the
+        # bare-metal fallback. Leave empty unless a concrete key env is known.
+        if base_url and "localhost" in base_url:
+            key_env = "HERMES_LOCAL_KEY"
+    except Exception as exc:  # never let config reading break registration
+        log.debug(f"_read_hermes_live_config failed ({exc}); using empty live cfg.")
+    return model, base_url, key_env
+
+
+def ensure_live_provider() -> None:
+    """Guarantee the live Hermes provider is registered before any routing.
+
+    CRITICAL FIX (Phase 14): ``register()`` runs only in the process that
+    loads the plugin at Hermes startup. One-shot ``hermes -z`` invocations and
+    cron jobs execute the ``llm_request`` middleware in a *separate* worker
+    process where ``register()`` is never re-invoked, so the live provider was
+    never in that process's Router provider set -> every ``decide()`` raised
+    ``No providers match policy BALANCED for route chat`` and the request was
+    passed through unchanged.
+
+    This makes registration lazy + idempotent and callable from the middleware
+    itself, so ANY request path (interactive, ``-z``, cron) ends up with the
+    live ``hermes`` provider registered before the first ``decide()``.
+
+    Resolution order for the live model/base_url:
+      1. ``HERMES_ROUTING_LIVE_*`` env vars (explicit, set by register()).
+      2. Hermes's own config.yaml (active HERMES_HOME) — covers subprocesses
+         that inherit no routing env.
+    """
+    try:
+        # Ensure the router exists before we try to mutate its provider set.
+        # In the middleware entry path this runs BEFORE the first _get_plugin()
+        # call, so we must build it here (idempotent) or _require_router()
+        # would raise and registration would be silently skipped.
+        router = _require_router()
+    except Exception:
+        try:
+            _get_plugin()
+            router = _require_router()
+        except Exception:
+            return  # router not available; register()/first get_plugin handles it
+
+    # Idempotent: if the live provider is already present with a usable base_url
+    # (non-empty, or we have no better info), do nothing.
+    existing = router.config.providers.get(_live_provider_key)
+    if existing is not None and existing.base_url:
+        return
+
+    model = os.environ.get("HERMES_ROUTING_LIVE_MODEL", "") or ""
+    base_url = os.environ.get("HERMES_ROUTING_LIVE_BASE_URL", "") or ""
+    key_env = os.environ.get("HERMES_ROUTING_LIVE_KEY_ENV", "") or ""
+    if not base_url:
+        # Subprocess / -z / cron path: derive from Hermes config.yaml.
+        m, b, k = _read_hermes_live_config()
+        model = model or m
+        base_url = base_url or b
+        key_env = key_env or k
+    _register_live_provider(model, base_url, key_env)
+
+
 # ── Middleware: the routing seam ─────────────────────────────────────────────
 
 def start_watchdog_thread() -> None:
@@ -254,6 +346,15 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         start_watchdog_thread()
     except Exception as exc:  # never let scheduling break the request path
         log.debug(f"watchdog start skipped: {exc}")
+
+    # PHASE 14 FIX: guarantee the live provider is registered before routing.
+    # This covers ``-z`` / cron worker subprocesses where ``register()`` never
+    # runs, so the Router's provider set lacked ``hermes`` and every ``decide()``
+    # raised "No providers match policy BALANCED". Idempotent + never raises.
+    try:
+        ensure_live_provider()
+    except Exception as exc:  # registration must never break the request path
+        log.debug(f"ensure_live_provider skipped: {exc}")
 
     # _last_decision is the id-less backward-compat mirror; declared once here
     # so assignments in any branch are consistently module-global.
@@ -874,11 +975,9 @@ def register(ctx) -> None:
     _get_plugin(config_path)
 
     # Register the live Hermes runtime as a router provider so decisions and
-    # feedback share one namespace. Best-effort: reads from env if present.
-    live_model = os.environ.get("HERMES_ROUTING_LIVE_MODEL", "")
-    live_base_url = os.environ.get("HERMES_ROUTING_LIVE_BASE_URL", "")
-    live_key_env = os.environ.get("HERMES_ROUTING_LIVE_KEY_ENV", "")
-    _register_live_provider(live_model, live_base_url, live_key_env)
+    # feedback share one namespace. Best-effort: reads from env if present,
+    # else falls back to Hermes's own config.yaml (covers -z / cron subprocesses).
+    ensure_live_provider()
 
     # Register the routing middleware (the real reroute seam).
     ctx.register_middleware("llm_request", llm_request_middleware)
