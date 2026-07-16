@@ -1009,7 +1009,7 @@ def _direct_hedge_call(
     api_key: str | None,
     payload: dict[str, Any],
     timeout: float = 30.0,
-) -> Any:
+) -> tuple[Any, Any]:
     """Fire a *direct* hedge request to the same upstream via a fresh client.
 
     This is the hedge racer. It deliberately does NOT use ``next_call``
@@ -1017,6 +1017,13 @@ def _direct_hedge_call(
     path). We build a brand-new httpx-backed OpenAI-compatible client so the
     hedge is an independent connection that ``abort_fn`` can tear down without
     disturbing the primary's client.
+
+    Returns ``(json_body, client)`` — the client is captured so the loser's
+    TCP sockets can be deterministically torn down via ``abort_fn`` (Gate 4 /
+    v4.0 Fix 1). Previously this helper returned only ``resp.json()`` and
+    dropped the client, which made ``abort_fn`` a silent no-op (it received
+    ``None`` and ``agent._abort_request_openai_client`` early-returns on a
+    ``None`` client). Returning the live client restores the socket shutdown.
     """
     import httpx
 
@@ -1025,15 +1032,16 @@ def _direct_hedge_call(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     # Hedge is fire-and-forget racing; don't stream (we only need the result
-    # if it wins). Mirror the payload as-is.
-    resp = httpx.post(
-        url,
-        headers=headers,
-        content=json.dumps(payload),
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    return resp.json()
+    # if it wins). Mirror the payload as-is. Keep the client alive so the
+    # abort path can shut its sockets down.
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.post(
+            url,
+            headers=headers,
+            content=json.dumps(payload),
+        )
+        resp.raise_for_status()
+        return resp.json(), client
 
 
 def hedge_execution_middleware(**kwargs: Any) -> Any:
@@ -1096,7 +1104,17 @@ def hedge_execution_middleware(**kwargs: Any) -> Any:
         return next_call(request)
 
     def _hedge_racer():
-        return _direct_hedge_call(base_url, api_key, hedge_payload)
+        body, client = _direct_hedge_call(base_url, api_key, hedge_payload)
+        _hedge_racer.client = client  # capture for deterministic abort
+        return body
+
+    # The primary racer's client lives inside next_call's downstream; capture
+    # the agent-held client if the runtime exposes one so we can abort it when
+    # the primary loses (Constraint 2 / v4.0 Fix 1). May legitimately be None
+    # if the primary path manages its own client lifecycle.
+    primary_client = getattr(agent, "_request_client", None)
+    if primary_client is None:
+        primary_client = getattr(agent, "request_client", None)
 
     # Choose an adaptive delay based on whether the model looks reasoning-heavy.
     reasoning_hint = any(
@@ -1131,19 +1149,27 @@ def hedge_execution_middleware(**kwargs: Any) -> Any:
     if abort_fn is not None:
         try:
             if loser_is_hedge:
-                # The hedge used its own fresh client; we don't hold a direct
-                # reference, but abort_fn on the agent still tears down any
-                # lingering sockets for the hedge's connection. We pass the
-                # hedge's client if it exposed one; otherwise the agent-level
-                # abort sweeps it.
-                abort_fn(None)
+                # The hedge used its own fresh client; pass that exact client
+                # so abort_fn shuts its TCP sockets (v4.0 Fix 1). NEVER pass
+                # None — agent._abort_request_openai_client early-returns on a
+                # None client, which would leave the connection dangling.
+                loser_client = getattr(_hedge_racer, "client", None)
             else:
-                # Primary lost: abort the primary's client via the agent.
-                abort_fn(None)
-            log.debug(
-                f"[hedge:exec] abort_fn invoked on loser "
-                f"({'hedge' if loser_is_hedge else 'primary'})."
-            )
+                # Primary lost: abort the primary's client captured above.
+                loser_client = primary_client
+            if loser_client is not None:
+                abort_fn(loser_client)
+                log.debug(
+                    f"[hedge:exec] abort_fn invoked on loser "
+                    f"({'hedge' if loser_is_hedge else 'primary'}) client "
+                    f"{type(loser_client).__name__}."
+                )
+            else:
+                log.debug(
+                    f"[hedge:exec] no loser client captured for "
+                    f"({'hedge' if loser_is_hedge else 'primary'}); "
+                    f"abort_fn skipped (socket left to GC)."
+                )
         except Exception as exc:  # abort must never break the winner path
             log.warning(f"[hedge:exec] abort_fn raised (non-fatal): {exc!r}")
 

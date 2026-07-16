@@ -75,6 +75,11 @@ class HermesRoutingPlugin(RouterPlugin):
             self._router_config.circuit_breaker,
             db_path=str(self._config.path.parent / "circuit_breaker.db"),
         )
+        # Phase 19 (v4.1.0): restore persisted breaker state at startup so a
+        # provider that was OPEN before a restart stays OPEN (its half-open
+        # timeout clock is reset to process start). Driven via the shared
+        # LoopOwner so it is safe from the sync/loop-less register() context.
+        self._restore_breaker_state()
         self._budget = BudgetTracker(db_path=str(self._config.path.parent / "budgets.db"))
         self._router = Router(
             config=self._router_config,
@@ -87,6 +92,27 @@ class HermesRoutingPlugin(RouterPlugin):
         self._capability_router = CapabilityRouter(
             brains=self._router_config.brains, router=self._router
         )
+
+    def _restore_breaker_state(self) -> None:
+        """Restore persisted CircuitBreaker state from SQLite at startup.
+
+        Phase 19 (v4.1.0): guarantees a provider that was OPEN before a process
+        restart stays OPEN afterwards (its half-open timeout clock is reset to
+        process start). Safe from the sync/loop-less ``register()`` context
+        because it drives the async restore through the shared ``LoopOwner``
+        loop — the same single-loop pattern the watchdog/sync hooks use.
+        Best-effort and never raises: a missing/corrupt DB must not break plugin
+        registration.
+        """
+        cb = self._circuit_breaker
+        if cb is None:
+            return
+        try:
+            from .circuit_breaker import LoopOwner
+
+            LoopOwner.instance().run(cb.restore_startup_state())
+        except Exception as exc:  # pragma: no cover - defensive; never break startup
+            log.warning("hermes-routing: breaker state restore skipped (non-fatal): %s", exc)
 
     async def initialize(self, config_path: str | None = None) -> None:
         """Initialize all plugin components."""
@@ -116,6 +142,8 @@ class HermesRoutingPlugin(RouterPlugin):
             self._router_config.circuit_breaker,
             db_path=str(self._config.path.parent / "circuit_breaker.db"),
         )
+        # Phase 19 (v4.1.0): restore persisted breaker state at startup.
+        self._restore_breaker_state()
 
         self._telemetry = await create_telemetry_store(self._router_config.telemetry)
 

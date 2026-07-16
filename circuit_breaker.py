@@ -384,6 +384,83 @@ class CircuitBreaker:
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, _load_all)
 
+    async def restore_startup_state(self) -> dict[str, CircuitBreakerState]:
+        """Eagerly restore persisted breaker state from the DB at startup.
+
+        Phase 19 (v4.1.0) hardening: previously a freshly-instantiated
+        ``CircuitBreaker`` only lazily loaded a provider's state on its *first*
+        ``async_can_execute`` / ``async_get_state`` call. That lazy path had a
+        flaw: an OPEN provider whose ``last_failure`` was already older than
+        ``timeout_seconds`` would be flipped straight to HALF_OPEN on the first
+        post-restart check, so a provider that was OPEN before a restart did NOT
+        reliably *stay* OPEN after it.
+
+        This method loads every persisted row into ``self._states`` up front and,
+        for each OPEN provider, *refreshes* ``last_failure`` to "now" (and
+        persists it) so the half-open timeout countdown restarts from process
+        start. A provider that was OPEN before the restart therefore remains OPEN
+        for the full ``timeout_seconds`` window after the restart — exactly the
+        behaviour the directive requires. Idempotent: safe to call once at
+        registration / plugin init.
+
+        Returns the restored in-memory state map.
+        """
+        loop = asyncio.get_event_loop()
+        restored = await loop.run_in_executor(None, self._restore_startup_state_sync)
+        return restored
+
+    def _restore_startup_state_sync(self) -> dict[str, CircuitBreakerState]:
+        """Synchronous body of ``restore_startup_state`` (runs in executor)."""
+        now = time.time()
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT provider, state, failures, successes, last_failure,
+                       last_success, consecutive_failures, consecutive_successes,
+                       half_open_probes, updated_at,
+                       COALESCE(window_failures, '[]'), COALESCE(window_successes, '[]')
+                FROM circuit_breakers
+                """
+            ).fetchall()
+
+        import json as _json
+
+        restored: dict[str, CircuitBreakerState] = {}
+        for row in rows:
+            state = CircuitBreakerState(
+                provider=row[0],
+                state=CircuitState(row[1]),
+                failures=row[2],
+                successes=row[3],
+                last_failure=row[4],
+                last_success=row[5],
+                consecutive_failures=row[6],
+                consecutive_successes=row[7],
+                half_open_probes=row[8],
+                updated_at=row[9],
+                window_failures=_json.loads(row[10]) if row[10] else [],
+                window_successes=_json.loads(row[11]) if row[11] else [],
+            )
+            # OPEN providers get their timeout clock reset to process start so
+            # they genuinely stay OPEN after a restart (instead of immediately
+            # half-opening on the first check).
+            if state.state == CircuitState.OPEN:
+                state.last_failure = now
+                self._save_state(state)
+            restored[state.provider] = state
+
+        # Mirror into the in-memory cache so lazy accessors see the restored
+        # state immediately (no re-read from DB needed).
+        self._states.update(restored)
+        log.info(
+            "CircuitBreaker restored %d persisted state(s) from %s "
+            "(OPEN=%d).",
+            len(restored),
+            self.db_path,
+            sum(1 for s in restored.values() if s.state == CircuitState.OPEN),
+        )
+        return restored
+
     async def close(self) -> None:
         """Close any open connections."""
         pass
