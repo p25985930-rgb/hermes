@@ -170,6 +170,68 @@ class RouteConfig:
             sort_default=pp.get("sort_default", "throughput"),
         )
 
+    # ── PHASE 20: Strategic routing flags + privacy enforcement ──────────────
+    # OpenRouter-specific model optimization suffixes (`:nitro` = lowest
+    # latency, `:floor` = cheapest) and the privacy flag that must ride along
+    # on every OpenRouter-bound request.
+    #
+    # The adapter middleware owns the *only* seam it is allowed to touch: the
+    # outgoing ``request`` dict it returns to Hermes Core (it may rewrite
+    # ``model`` and annotate the request, but never ``base_url``/``api_key`` or
+    # the OpenAI client itself — that is Hermes Core's domain). So these flags
+    # are expressed as (a) model-string suffixes and (b) a ``data_collection``
+    # annotation on the request payload, both gated to OpenRouter targets.
+    def model_optimization(self) -> dict:
+        """Return the model-optimization configuration block.
+
+        Keys (all optional, with sane defaults):
+          nitro_suffix   -> str  (default ":nitro")
+          floor_suffix   -> str  (default ":floor")
+          # Route -> "nitro" | "floor" | "" (no suffix). Empty string means
+          # "do not add a suffix for this route" (e.g. local-only routes).
+          route_optimization -> dict[str, str]
+          # Base-url tokens that identify an OpenRouter (cloud, billable)
+          # target. Suffixes/privacy flags apply ONLY to these.
+          openrouter_base_url_tokens -> list[str]
+          # Base-url tokens that identify a LOCAL target. Suffixes are NEVER
+          # applied to local models (Constraint: local = no cloud optimization).
+          local_base_url_tokens -> list[str]
+          # When True (default), also treat any model slug containing a "/"
+          # (OpenRouter owner/model form, e.g. "opencode-zen/hy3-free") as an
+          # OpenRouter target even if base_url is not resolvable.
+          treat_slash_model_as_openrouter -> bool
+          enabled -> bool  (master switch; default True)
+        """
+        mo = self._c().get("model_optimization", {})
+        default_route_opt = {
+            "chat": "nitro",
+            "conversation": "nitro",
+            "code": "nitro",
+            "reasoning": "floor",
+            "vision": "nitro",
+            "tool_use": "nitro",
+            "embedding": "floor",
+            "local": "",
+            "default": "nitro",
+        }
+        route_opt = {**default_route_opt, **(mo.get("route_optimization", {}) or {})}
+        return {
+            "enabled": mo.get("enabled", True),
+            "nitro_suffix": mo.get("nitro_suffix", ":nitro"),
+            "floor_suffix": mo.get("floor_suffix", ":floor"),
+            "route_optimization": route_opt,
+            "openrouter_base_url_tokens": mo.get(
+                "openrouter_base_url_tokens", ["openrouter.ai", "openrouter.com"]
+            ),
+            "local_base_url_tokens": mo.get(
+                "local_base_url_tokens",
+                ["127.0.0.1", "localhost", "0.0.0.0", "::1"],
+            ),
+            "treat_slash_model_as_openrouter": mo.get(
+                "treat_slash_model_as_openrouter", True
+            ),
+        }
+
     def hedge_rule(self, route: str) -> dict | None:
         rules = self._c().get("hedging", {}).get("rules", {})
         r = rules.get(route, {})

@@ -336,6 +336,125 @@ def stop_watchdog_thread() -> None:
             log.warning(f"hermes-routing: watchdog thread stop error (non-fatal): {exc}")
 
 
+def _is_openrouter_target(model: str, base_url: str, mo: dict) -> bool:
+    """Phase 20: decide whether a routing target is an OpenRouter (cloud,
+    billable) endpoint that accepts ``:nitro``/``:floor`` suffixes and the
+    ``data_collection`` privacy flag.
+
+    A target is OpenRouter when EITHER:
+      * its base_url contains an OpenRouter token (openrouter.ai/.com), OR
+      * ``treat_slash_model_as_openrouter`` is set and the model slug has the
+        OpenRouter ``owner/model`` form (contains a ``/``), AND it is NOT a
+        local target (base_url contains a loopback token).
+    Local models (127.0.0.1/localhost/...) are NEVER treated as OpenRouter.
+    """
+    base_low = str(base_url or "").lower()
+    # Local targets are explicitly excluded from cloud optimization.
+    if any(tok in base_low for tok in mo.get("local_base_url_tokens", _LOCAL_HOST_TOKENS)):
+        return False
+    if any(tok in base_low for tok in mo.get("openrouter_base_url_tokens", ["openrouter.ai", "openrouter.com"])):
+        return True
+    if mo.get("treat_slash_model_as_openrouter", True) and "/" in str(model or ""):
+        return True
+    return False
+
+
+def _apply_routing_flags(request: dict, route: str, decision: object) -> dict:
+    """Phase 20: apply OpenRouter optimization suffixes + privacy flag.
+
+    Mutates and returns ``request`` (the outgoing payload dict the middleware
+    hands back to Hermes Core). This is the ONLY seam the adapter is permitted
+    to touch — it rewrites ``model`` and annotates the request; it never
+    injects ``base_url``/``api_key`` or builds the OpenAI client (that is
+    Hermes Core's domain).
+
+    Behaviour:
+      * If ``model_optimization.enabled`` is False, only the privacy flag is
+        applied (still gated to OpenRouter targets).
+      * Append ``:nitro`` for routes mapped to "nitro" (fast/low-latency),
+        ``:floor`` for routes mapped to "floor" (cheapest), and nothing for
+        routes mapped to "" (e.g. local).
+      * Never double-append: if the suffix is already present, skip.
+      * Inject ``data_collection`` (from ``provider_policy.data_collection``,
+        default "deny") into the request both top-level and under a
+        ``provider`` sub-dict, but ONLY for OpenRouter targets. Local models
+        never receive cloud privacy/optimization annotations.
+      * ``auto_route`` decisions (brain = ``auto/`` alias) are left untouched
+        — the live endpoint owns the concrete model.
+
+    Returns the (possibly mutated) request dict.
+    """
+    try:
+        cfg = _require_router().config
+    except Exception:
+        return request
+
+    # model_optimization() lives on the RouteConfig yaml loader (the plugin's
+    # ``_config``), not on the Router's resolved RouterConfig dataclass. Reach
+    # it via the plugin instance; fall back to safe defaults if unavailable.
+    try:
+        mo = _plugin._config.model_optimization()
+    except Exception:
+        mo = {
+            "enabled": True,
+            "nitro_suffix": ":nitro",
+            "floor_suffix": ":floor",
+            "route_optimization": {"chat": "nitro", "default": "nitro"},
+            "openrouter_base_url_tokens": ["openrouter.ai", "openrouter.com"],
+            "local_base_url_tokens": list(_LOCAL_HOST_TOKENS),
+            "treat_slash_model_as_openrouter": True,
+        }
+
+    model = request.get("model", "")
+    base_url = ""
+    try:
+        base_url = getattr(decision, "base_url", "") or ""
+    except Exception:
+        base_url = ""
+
+    is_or = _is_openrouter_target(model, base_url, mo)
+
+    # ── Privacy enforcement (data_collection: deny) ─────────────────────────
+    # Injected into the outgoing request payload — the only channel this plugin
+    # controls. Hermes Core (or a downstream OpenRouter shim) can read it.
+    data_collection = "deny"
+    try:
+        data_collection = cfg.provider_policy.data_collection or "deny"
+    except Exception:
+        pass
+    if is_or and data_collection:
+        request["data_collection"] = data_collection
+        provider_block = request.get("provider")
+        if not isinstance(provider_block, dict):
+            provider_block = {}
+            request["provider"] = provider_block
+        provider_block["data_collection"] = data_collection
+
+    # ── Optimization suffixes (nitro / floor) ───────────────────────────────
+    if not mo.get("enabled", True):
+        return request
+    # auto_route brains leave the model to the live endpoint.
+    try:
+        if getattr(decision, "auto_route", False):
+            return request
+    except Exception:
+        pass
+    if not is_or:
+        return request
+
+    route_key = (route or "default").lower()
+    route_opt = mo.get("route_optimization", {}) or {}
+    opt = route_opt.get(route_key, route_opt.get("default", "nitro"))
+
+    nitro = mo.get("nitro_suffix", ":nitro")
+    floor = mo.get("floor_suffix", ":floor")
+    if opt == "nitro" and not str(model).endswith(nitro):
+        request["model"] = f"{model}{nitro}"
+    elif opt == "floor" and not str(model).endswith(floor):
+        request["model"] = f"{model}{floor}"
+    return request
+
+
 def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     """``llm_request`` middleware callback.
 
@@ -652,6 +771,17 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     # stash the decision for budget/observability (see below).
     if decision.model and decision.model != model and not decision.auto_route:
         request["model"] = decision.model
+
+    # ── PHASE 20: Strategic routing flags + privacy enforcement ────────────
+    # Apply OpenRouter ``:nitro``/``:floor`` optimization suffixes and the
+    # ``data_collection: deny`` privacy flag to the outgoing request payload.
+    # Only mutates ``model`` / annotates the request — never base_url/api_key
+    # (hard contract). Local models are excluded. Best-effort: never breaks
+    # the request path.
+    try:
+        request = _apply_routing_flags(request, route, decision)
+    except Exception as exc:  # flags must never break the user's request
+        log.warning(f"[phase20] routing flags skipped ({exc}); request unchanged.")
 
     # Stash the decision keyed by Hermes' request correlation id so that the
     # feedback hooks can credit the right provider even when requests are

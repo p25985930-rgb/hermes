@@ -175,6 +175,32 @@ provider_policy:
   allow_fallbacks: true
   sort_default: "throughput"   # cost | latency | quality | throughput
 
+# ── PHASE 20: Strategic routing flags + privacy enforcement ────────────────
+# OpenRouter-specific model optimization suffixes and the data-collection
+# privacy flag. Applied by the adapter middleware to the outgoing request
+# payload (model string + data_collection annotation) — the only seam the
+# plugin may touch (it never rewrites base_url/api_key or builds the OpenAI
+# client; that is Hermes Core's domain). Suffixes apply ONLY to OpenRouter
+# targets (base_url contains openrouter.ai/.com, or a "owner/model" slug with
+# treat_slash_model_as_openrouter enabled) and NEVER to local models.
+model_optimization:
+  enabled: true
+  nitro_suffix: ":nitro"        # lowest-latency optimization (fast routes)
+  floor_suffix: ":floor"        # cheapest-price optimization (cheap routes)
+  route_optimization:
+    chat: "nitro"
+    conversation: "nitro"
+    code: "nitro"
+    vision: "nitro"
+    tool_use: "nitro"
+    reasoning: "floor"
+    embedding: "floor"
+    local: ""
+    default: "nitro"
+  openrouter_base_url_tokens: ["openrouter.ai", "openrouter.com"]
+  local_base_url_tokens: ["127.0.0.1", "localhost", "0.0.0.0", "::1"]
+  treat_slash_model_as_openrouter: true
+
 # Hedging configuration (fire parallel request if primary is slow)
 hedging:
   enabled: false
