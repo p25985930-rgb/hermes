@@ -7,6 +7,7 @@ from __future__ import annotations
 from .adapter import register as register  # Hermes plugin entry point (register(ctx))
 from .capability_router import CapabilityRouter
 from .circuit_breaker import CircuitBreaker, CircuitBreakerState, SyncCircuitBreaker
+from .hedge import ADAPTIVE_DELAY_FAST, ADAPTIVE_DELAY_REASONING, HedgeExecutor, HedgeResult
 from .watchdog import Watchdog, start_watchdog
 from .classifier import ClassificationResult, Classifier
 from .config import RouteConfig, get_config, reload_config
@@ -69,7 +70,7 @@ from .telemetry import (
     create_telemetry_store,
 )
 
-__version__ = "3.5.0"
+__version__ = "3.6.0"
 
 __all__ = [
     # Contract (frozen)
@@ -114,6 +115,11 @@ __all__ = [
     "CircuitBreaker",
     "CircuitBreakerState",
     "SyncCircuitBreaker",
+    # Hedge Executor (Phase 13, v3.6)
+    "HedgeExecutor",
+    "HedgeResult",
+    "ADAPTIVE_DELAY_FAST",
+    "ADAPTIVE_DELAY_REASONING",
     # Watchdog (Phase 7)
     "Watchdog",
     "start_watchdog",
