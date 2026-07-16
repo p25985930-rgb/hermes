@@ -127,14 +127,29 @@ def resolve_primary_endpoint() -> str:
 async def _default_probe(
     endpoint: str, timeout: float, client: httpx.AsyncClient | None = None
 ) -> bool:
-    """Return True iff the endpoint responds 2xx (OpenAI /models shape)."""
+    """Return True iff the endpoint returns HTTP 200.
+
+    v3.7.1: the probe relies ONLY on the HTTP status code. It deliberately
+    does NOT parse the response body or inspect any JSON keys — a malformed
+    or schema-drifting body must never be mistaken for an outage. Any other
+    outcome (non-200 status, network error, timeout, invalid URL) is a probe
+    failure, and the exact exception is logged as WARNING so a genuine failure
+    mode is visible in the logs instead of being silently swallowed.
+    """
     own_client = client is None
     cl = client or httpx.AsyncClient(timeout=timeout)
     try:
         resp = await cl.get(endpoint)
-        return 200 <= resp.status_code < 300
+        # Status-code-only check. No body parsing, no key inspection.
+        if resp.status_code == 200:
+            return True
+        log.warning(
+            f"[watchdog] probe to {endpoint} returned non-200 status "
+            f"({resp.status_code}); treating as failure."
+        )
+        return False
     except Exception as exc:  # network error / timeout / invalid URL
-        log.debug(f"[watchdog] probe to {endpoint} failed: {exc!r}")
+        log.warning(f"[watchdog] probe to {endpoint} failed with exception: {exc!r}")
         return False
     finally:
         if own_client:
