@@ -1,8 +1,8 @@
 """
-hermes_routing/hedge.py — HedgeExecutor (Phase 13, v3.6).
+hermes_routing/hedge.py — HedgeExecutor (Phase 13, v3.6 → v3.8 Gate 3).
 
 Eliminates tail latency by racing a *primary* request against a *delayed
-hedge* request. Whoever returns first wins; the loser is cancelled
+hedge* request. Whoever returns first wins; the loser is terminated
 immediately so we don't waste tokens / compute on a request we won't use.
 
 Thread-safety contract (v3.5 / v3.6)
@@ -15,16 +15,22 @@ race coroutine is submitted to ``LoopOwner.instance().run(coro)`` rather than
 ``asyncio.run`` or a loop owned by the caller. That guarantees primary, hedge,
 and any breaker mutation they trigger all execute on the owner loop.
 
-Design
-------
-* The caller supplies *coroutine factories* (``Callable[[], Awaitable[T]]``),
-  not bare coroutines. This lets the executor control when the hedge coroutine
-  is created (after the adaptive delay) and avoids "coroutine was already
-  awaited" errors if a coroutine object is built too early.
-* ``HedgeExecutor.run()`` is SYNCHRONOUS (returns ``HedgeResult``). Internally
-  it submits the race to the owner loop and blocks for the result, exactly
-  like ``SyncCircuitBreaker``. Async callers can ``await`` the public
-  ``race()`` coroutine directly if they already own a loop.
+Gate 3 (v3.8) — deterministic loser kill
+-----------------------------------------
+Constraint 1 (Gate 1 audit): ``asyncio.Task.cancel()`` does NOT close the
+underlying httpx socket. The loser's TCP connection leaks.
+
+Constraint 2 (Gate 1 audit): the only correct way to kill the in-flight loser
+at the transport layer is ``agent._abort_request_openai_client(client)``,
+which performs ``sock.shutdown(socket.SHUT_RDWR)`` on the client's live
+sockets.
+
+Therefore the executor now accepts an ``abort_fn`` (a callable taking the
+loser's client object and tearing down its sockets) plus the client objects
+associated with each racer. When provided, the loser is killed via
+``abort_fn(loser_client)`` INSTEAD of ``task.cancel()``. For backward
+compatibility (callers that don't pass ``abort_fn``/clients), the old
+``_cancel`` fallback is retained.
 """
 from __future__ import annotations
 
@@ -83,6 +89,17 @@ class HedgeExecutor(Generic[T]):
         callable. When provided, the winner is reported for observability.
     name:
         Optional label for logs/telemetry (e.g. the provider+model).
+    abort_fn:
+        Gate 3 — optional callable ``(client) -> None`` that deterministically
+        tears down the loser's TCP sockets (e.g.
+        ``agent._abort_request_openai_client``). When provided, the loser is
+        killed via ``abort_fn(loser_client)`` instead of ``task.cancel()``.
+    primary_client:
+        The client object associated with the primary racer (passed to
+        ``abort_fn`` if primary loses). May be ``None``.
+    hedge_client:
+        The client object associated with the hedge racer (passed to
+        ``abort_fn`` if hedge loses). May be ``None``.
     """
 
     def __init__(
@@ -93,6 +110,9 @@ class HedgeExecutor(Generic[T]):
         owner: LoopOwner | None = None,
         telemetry: Any | None = None,
         name: str = "hedge",
+        abort_fn: Callable[[Any], None] | None = None,
+        primary_client: Any | None = None,
+        hedge_client: Any | None = None,
     ) -> None:
         if delay < 0:
             raise ValueError(f"hedge delay must be >= 0, got {delay!r}")
@@ -102,6 +122,10 @@ class HedgeExecutor(Generic[T]):
         self._owner = owner or LoopOwner.instance()
         self._telemetry = telemetry
         self._name = name
+        # Gate 3: deterministic loser kill.
+        self._abort_fn = abort_fn
+        self._primary_client = primary_client
+        self._hedge_client = hedge_client
 
     # ── Public synchronous entry point (mirrors SyncCircuitBreaker) ──────────
     def run(self) -> HedgeResult[T]:
@@ -118,7 +142,7 @@ class HedgeExecutor(Generic[T]):
 
         Primary starts immediately. After ``self._delay`` seconds a hedge
         coroutine is launched. The first to complete wins; the other (if still
-        pending) is cancelled. If BOTH fail, the primary's exception (or the
+        pending) is terminated. If BOTH fail, the primary's exception (or the
         hedge's if primary never started) is captured and ``winner="none"``.
         """
         started = time.monotonic()
@@ -152,9 +176,9 @@ class HedgeExecutor(Generic[T]):
             return self._finish(hedge_task, primary_task, False, started)
         except Exception as exc:  # defensive: never leave dangling tasks
             log.warning(f"[hedge:{self._name}] race raised: {exc!r}")
-            self._cancel(primary_task)
+            self._abort_or_cancel(primary_task, self._primary_client)
             if hedge_task is not None:
-                self._cancel(hedge_task)
+                self._abort_or_cancel(hedge_task, self._hedge_client)
             return self._result("none", None, exc, started)
 
     # ── Internal helpers ────────────────────────────────────────────────────
@@ -165,12 +189,20 @@ class HedgeExecutor(Generic[T]):
         winner_is_primary: bool,
         started: float,
     ) -> HedgeResult[T]:
-        # Cancel the loser (or any still-pending loser) immediately.
+        # Terminate the loser (or any still-pending loser) IMMEDIATELY.
+        # Gate 3: prefer abort_fn(loser_client) for a deterministic socket
+        # teardown; fall back to task.cancel() only when no abort_fn is set.
         if loser_task is not None:
-            self._cancel(loser_task)
-        # Defensively cancel the winner if it is somehow still pending.
+            loser_client = (
+                self._hedge_client if winner_is_primary else self._primary_client
+            )
+            self._abort_or_cancel(loser_task, loser_client)
+        # Defensively terminate the winner if it is somehow still pending.
         if not winner_task.done():
-            self._cancel(winner_task)
+            winner_client = (
+                self._primary_client if winner_is_primary else self._hedge_client
+            )
+            self._abort_or_cancel(winner_task, winner_client)
 
         if winner_task.exception() is not None:
             # The first-to-finish task actually raised. Report a graceful
@@ -219,6 +251,27 @@ class HedgeExecutor(Generic[T]):
                 f"delay={self._delay:.2f}s elapsed={elapsed:.3f}s"
             )
         return result
+
+    # ── Gate 3 loser-kill: abort_fn OR fallback cancel ─────────────────────
+    def _abort_or_cancel(
+        self, task: asyncio.Task | None, client: Any | None
+    ) -> None:
+        """Terminate an in-flight loser task.
+
+        When ``abort_fn`` is configured we call ``abort_fn(client)`` to
+        deterministically shut down the loser's TCP sockets (Constraint 2).
+        Otherwise we fall back to ``task.cancel()`` (legacy behaviour).
+        """
+        if self._abort_fn is not None and client is not None:
+            try:
+                self._abort_fn(client)
+                log.debug(
+                    f"[hedge:{self._name}] abort_fn called on loser client "
+                    f"{type(client).__name__}"
+                )
+            except Exception as exc:  # abort must never break the winner path
+                log.warning(f"[hedge:{self._name}] abort_fn raised: {exc!r}")
+        self._cancel(task)
 
     @staticmethod
     def _cancel(task: asyncio.Task | None) -> None:

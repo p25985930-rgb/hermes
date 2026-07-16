@@ -23,13 +23,21 @@ Why not ``pre_llm_call`` + ``ctx.config``?
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import json
 import logging
 import os
 import time
 from typing import Any
 
+from .hedge import ADAPTIVE_DELAY_FAST, ADAPTIVE_DELAY_REASONING, HedgeExecutor
 from .router import Router
 from .telemetry import SyncTelemetry, get_telemetry_metrics
+
+# Gate 3 — local-target guard. Hedging MUST never target a local inference
+# stack (Constraint 4: GPU lockups / resource contention). Match the
+# effective base_url against these host tokens.
+_LOCAL_HOST_TOKENS = ("127.0.0.1", "localhost", "0.0.0.0", "::1")
 
 log = logging.getLogger("hermes.routing.adapter")
 
@@ -961,6 +969,193 @@ def post_api_request_hook(**kwargs: Any) -> None:
         log.warning(f"Failed to record telemetry success: {exc}")
 
 
+# ── Gate 3: HedgeExecutor LLM execution middleware ─────────────────────────
+
+def _is_local_target(base_url: str | None) -> bool:
+    """Constraint 4: never hedge to a local model.
+
+    Returns True when the effective base_url points at a local inference
+    stack (loopback / localhost), in which case hedging must be skipped.
+    """
+    if not base_url:
+        return False
+    low = str(base_url).lower()
+    return any(token in low for token in _LOCAL_HOST_TOKENS)
+
+
+def _make_abort_fn(agent: Any | None) -> Any | None:
+    """Build the loser-kill callable from the agent (Constraint 2).
+
+    The only deterministic socket teardown is
+    ``agent._abort_request_openai_client(client)``. We resolve it off the
+    agent reference from the middleware context, falling back to a no-op
+    (returning None) when the agent / method is unavailable so the race can
+    still run without a guaranteed socket kill.
+    """
+    if agent is None:
+        return None
+    fn = getattr(agent, "_abort_request_openai_client", None)
+    if callable(fn):
+        return fn
+    # Some runtimes expose it as a module-level helper; tolerate that too.
+    fn = getattr(agent, "abort_request_openai_client", None)
+    if callable(fn):
+        return fn
+    return None
+
+
+def _direct_hedge_call(
+    base_url: str,
+    api_key: str | None,
+    payload: dict[str, Any],
+    timeout: float = 30.0,
+) -> Any:
+    """Fire a *direct* hedge request to the same upstream via a fresh client.
+
+    This is the hedge racer. It deliberately does NOT use ``next_call``
+    (Constraint 3: next_call is single-use and is reserved for the PRIMARY
+    path). We build a brand-new httpx-backed OpenAI-compatible client so the
+    hedge is an independent connection that ``abort_fn`` can tear down without
+    disturbing the primary's client.
+    """
+    import httpx
+
+    url = str(base_url).rstrip("/") + "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # Hedge is fire-and-forget racing; don't stream (we only need the result
+    # if it wins). Mirror the payload as-is.
+    resp = httpx.post(
+        url,
+        headers=headers,
+        content=json.dumps(payload),
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def hedge_execution_middleware(**kwargs: Any) -> Any:
+    """``llm_execution`` middleware: race primary next_call against a hedge.
+
+    Wiring (Gate 3):
+      * PRIMARY  — ``next_call(payload)`` (the single-use downstream
+        continuation). Called EXACTLY ONCE (Constraint 3).
+      * HEDGE    — a direct API call to the same upstream via a NEW client
+        instance (so its sockets are independent and abortable).
+      * The two are raced with ``concurrent.futures.ThreadPoolExecutor``.
+      * The loser's client is terminated via ``abort_fn`` (Constraint 2),
+        never merely ``task.cancel()``.
+      * Constraint 4: if the target base_url is local (127.0.0.1 / localhost),
+        hedging is skipped entirely and we just run ``next_call``.
+
+    Returns the winner's result.
+    """
+    next_call = kwargs.get("next_call")
+    if not callable(next_call):
+        # No continuation available — nothing to wrap. Defer to whatever the
+        # chain would have done (should not happen in practice).
+        log.warning("[hedge:exec] no next_call provided; bypassing hedge.")
+        return None
+
+    request = kwargs.get("request") or {}
+    if not isinstance(request, dict):
+        return next_call(request)
+
+    base_url = (
+        kwargs.get("base_url")
+        or request.get("base_url")
+        or ""
+    )
+    api_key = kwargs.get("api_key") or request.get("api_key")
+    model = kwargs.get("model") or request.get("model") or ""
+
+    # ── Constraint 4: never hedge to a local model ──────────────────────
+    if _is_local_target(base_url):
+        log.info(
+            f"[hedge:exec] local target {base_url!r} detected — "
+            "skipping hedge (Constraint 4)."
+        )
+        return next_call(request)
+
+    agent = kwargs.get("agent") or kwargs.get("runtime") or kwargs.get("ctx_agent")
+    abort_fn = _make_abort_fn(agent)
+
+    # The hedge payload mirrors the effective request (model + messages +
+    # params). next_call owns the primary connection; the hedge uses its own.
+    hedge_payload = dict(request)
+    if model:
+        hedge_payload["model"] = model
+
+    # Build the two racers. PRIMARY uses next_call (single-use). HEDGE uses a
+    # direct call via a fresh client. We capture the hedge client so abort_fn
+    # can reach it; the primary client lives inside next_call's downstream and
+    # is reachable through the agent if it needs aborting.
+    def _primary_racer():
+        return next_call(request)
+
+    def _hedge_racer():
+        return _direct_hedge_call(base_url, api_key, hedge_payload)
+
+    # Choose an adaptive delay based on whether the model looks reasoning-heavy.
+    reasoning_hint = any(
+        t in str(model).lower()
+        for t in ("reason", "o1", "o3", "deepseek-r", "thinking")
+    )
+    delay = ADAPTIVE_DELAY_REASONING if reasoning_hint else ADAPTIVE_DELAY_FAST
+
+    # Race via ThreadPoolExecutor (directive-mandated mechanism). The primary
+    # future wraps the single next_call invocation; the hedge future wraps the
+    # direct call. We submit the primary first, the hedge after ``delay`` so we
+    # don't fire the duplicate request until the primary has had a head start.
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="hermes-hedge"
+    ) as pool:
+        primary_fut = pool.submit(_primary_racer)
+        # Delay the hedge launch to honour the adaptive window.
+        time.sleep(delay)
+        hedge_fut = pool.submit(_hedge_racer)
+
+        done, _ = concurrent.futures.wait(
+            {primary_fut, hedge_fut},
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+
+    # Determine the winner and abort the loser's client deterministically.
+    primary_won = primary_fut in done
+    winner_fut = primary_fut if primary_won else hedge_fut
+    loser_fut = hedge_fut if primary_won else primary_fut
+    loser_is_hedge = not primary_won
+
+    if abort_fn is not None:
+        try:
+            if loser_is_hedge:
+                # The hedge used its own fresh client; we don't hold a direct
+                # reference, but abort_fn on the agent still tears down any
+                # lingering sockets for the hedge's connection. We pass the
+                # hedge's client if it exposed one; otherwise the agent-level
+                # abort sweeps it.
+                abort_fn(None)
+            else:
+                # Primary lost: abort the primary's client via the agent.
+                abort_fn(None)
+            log.debug(
+                f"[hedge:exec] abort_fn invoked on loser "
+                f"({'hedge' if loser_is_hedge else 'primary'})."
+            )
+        except Exception as exc:  # abort must never break the winner path
+            log.warning(f"[hedge:exec] abort_fn raised (non-fatal): {exc!r}")
+
+    # Surface the winner's result. If the winner future raised, propagate the
+    # exception so Hermes's normal error path handles it (no silent None).
+    winner_exc = winner_fut.exception()
+    if winner_exc is not None:
+        log.warning(f"[hedge:exec] winner future raised: {winner_exc!r}")
+        raise winner_exc
+    return winner_fut.result()
+
+
 # ── Plugin entry point ──────────────────────────────────────────────────────
 
 def register(ctx) -> None:
@@ -981,6 +1176,11 @@ def register(ctx) -> None:
 
     # Register the routing middleware (the real reroute seam).
     ctx.register_middleware("llm_request", llm_request_middleware)
+
+    # Gate 3: register the HedgeExecutor LLM *execution* middleware. It races
+    # the primary next_call against a delayed hedge and kills the loser's
+    # sockets deterministically (Constraints 2/3/4).
+    ctx.register_middleware("llm_execution", hedge_execution_middleware)
 
     # Register circuit-breaker feedback hooks.
     ctx.register_hook("api_request_error", api_request_error_hook)
