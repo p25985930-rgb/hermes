@@ -67,10 +67,11 @@ from .telemetry import (
     TelemetryStore,
     SyncTelemetry,
     get_telemetry_metrics,
+    get_hedge_win_rate,
     create_telemetry_store,
 )
 
-__version__ = "4.2.1"
+__version__ = "4.3.0"
 
 __all__ = [
     # Contract (frozen)

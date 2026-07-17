@@ -96,12 +96,21 @@ class TelemetryStore:
                     hedge_triggered INTEGER NOT NULL,
                     fallback_used INTEGER NOT NULL,
                     circuit_open INTEGER NOT NULL,
+                    hedge_winner TEXT,
                     metadata TEXT,
                     feedback_rating INTEGER,
                     feedback_notes TEXT,
                     created_at REAL NOT NULL
                 )
             """)
+            # v4.3.0: hedge winner dimension. Idempotent ALTER (no-op on fresh DB).
+            try:
+                conn.execute(
+                    "ALTER TABLE telemetry ADD COLUMN hedge_winner TEXT"
+                )
+            except sqlite3.OperationalError:
+                # column already exists
+                pass
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_telemetry_timestamp ON telemetry(timestamp)
             """)
@@ -180,6 +189,65 @@ class TelemetryStore:
             feedback_rating=row["feedback_rating"],
             feedback_notes=row["feedback_notes"],
         )
+
+    async def record_hedge(
+        self,
+        winner: str,
+        name: str = "hedge",
+        delay: float = 0.0,
+        elapsed: float = 0.0,
+    ) -> None:
+        """Record the outcome of a hedge race (v4.3.0, async store path).
+
+        Persists which leg won (``winner`` in ``{"primary", "hedge", "none"}``)
+        into the shared ``telemetry`` table. Best-effort: write errors are
+        swallowed so they can never break the request path.
+        """
+        import json as _json
+
+        row = (
+            str(uuid.uuid4()),
+            time.time(),
+            "chat",
+            name or "hedge",
+            "",
+            int((elapsed or 0.0) * 1000),
+            0,
+            0,
+            0.0,
+            1,
+            None,
+            "balanced",
+            1,  # hedge_triggered
+            0,  # fallback_used
+            0,  # circuit_open
+            winner,
+            _json.dumps({"hedge": True, "delay": delay, "elapsed": elapsed}),
+            None,
+            None,
+            time.time(),
+        )
+
+        def _write():
+            with self._db() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO telemetry (
+                        id, timestamp, route, provider, model, latency_ms,
+                        tokens_in, tokens_out, cost_usd, success, error,
+                        policy, hedge_triggered, fallback_used, circuit_open,
+                        hedge_winner, metadata, feedback_rating, feedback_notes,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row,
+                )
+
+        try:
+            loop = asyncio.get_event_loop()
+            await loop.run_in_executor(None, _write)
+        except Exception as exc:  # pragma: no cover - defensive
+            log.debug(f"TelemetryStore.record_hedge failed: {exc!r}")
 
     async def start(self) -> None:
         """Start background flush task."""
@@ -497,13 +565,22 @@ class SyncTelemetry:
                     hedge_triggered INTEGER NOT NULL,
                     fallback_used INTEGER NOT NULL,
                     circuit_open INTEGER NOT NULL,
+                    hedge_winner TEXT,
                     metadata TEXT,
                     feedback_rating INTEGER,
                     feedback_notes TEXT,
                     created_at REAL NOT NULL
                 )
-            """
+                """
             )
+            # v4.3.0: hedge winner dimension. Idempotent ALTER (no-op on fresh DB).
+            try:
+                conn.execute(
+                    "ALTER TABLE telemetry ADD COLUMN hedge_winner TEXT"
+                )
+            except sqlite3.OperationalError:
+                # column already exists
+                pass
 
     @contextmanager
     def _connect(self):
@@ -597,6 +674,7 @@ class SyncTelemetry:
         fallback_used: bool,
         circuit_open: bool,
         metadata: dict | None,
+        hedge_winner: str | None = None,
     ) -> None:
         try:
             with self._lock:
@@ -607,8 +685,9 @@ class SyncTelemetry:
                             id, timestamp, route, provider, model, latency_ms,
                             tokens_in, tokens_out, cost_usd, success, error,
                             policy, hedge_triggered, fallback_used, circuit_open,
-                            metadata, feedback_rating, feedback_notes, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            hedge_winner, metadata, feedback_rating, feedback_notes,
+                            created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             str(uuid.uuid4()),
@@ -626,6 +705,7 @@ class SyncTelemetry:
                             1 if hedge_triggered else 0,
                             1 if fallback_used else 0,
                             1 if circuit_open else 0,
+                            hedge_winner,
                             json.dumps(metadata) if metadata else None,
                             None,
                             None,
@@ -634,6 +714,108 @@ class SyncTelemetry:
                     )
         except Exception as exc:  # telemetry must NEVER break the request path
             log.warning(f"SyncTelemetry write failed: {exc}")
+
+    def record_hedge(
+        self,
+        winner: str,
+        name: str = "hedge",
+        delay: float = 0.0,
+        elapsed: float = 0.0,
+        route: str = "chat",
+        policy: str = "balanced",
+    ) -> None:
+        """Record the outcome of a hedge race (v4.3.0).
+
+        Persists which leg won (``winner`` in ``{"primary", "hedge", "none"}``)
+        so ``get_hedge_win_rate()`` can later compute primary-vs-hedge win
+        ratios. Signature matches the hook the :class:`HedgeExecutor` already
+        calls (``telemetry.record_hedge(winner, name, delay, elapsed)``), so
+        passing a :class:`SyncTelemetry` instance as the executor's ``telemetry``
+        sink makes the race outcome flow straight into the telemetry store.
+
+        Never raises — telemetry must not break the request path.
+        """
+        try:
+            self._insert(
+                provider=name or "hedge",
+                model="",
+                route=route,
+                policy=policy,
+                latency_ms=int((elapsed or 0.0) * 1000),
+                tokens_in=0,
+                tokens_out=0,
+                cost_usd=0.0,
+                success=True,
+                error=None,
+                hedge_triggered=True,
+                fallback_used=False,
+                circuit_open=False,
+                metadata={
+                    "hedge": True,
+                    "delay": delay,
+                    "elapsed": elapsed,
+                },
+                hedge_winner=winner,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            log.debug(f"record_hedge failed: {exc!r}")
+
+
+def get_hedge_win_rate(db_path: str = "telemetry.db") -> dict:
+    """Query the hedge win rate from the shared telemetry table (v4.3.0).
+
+    Computes how often each leg of a hedge race won. Reads directly from the
+    SQLite ``telemetry`` table (the same table written by both the async
+    :class:`TelemetryStore` and the synchronous :class:`SyncTelemetry` facade
+    via ``record_hedge``), so it reflects every recorded race. Purely
+    synchronous so it can be called from any context (CLI, eval sweep, test)
+    without an event loop.
+
+    Returns a dict with these keys:
+      * attempts      — number of recorded hedge races (hedge_winner IS NOT NULL)
+      * primary_wins  — races won by the primary leg
+      * hedge_wins    — races won by the hedge leg
+      * no_winner     — races that finished with winner="none" (both legs failed)
+      * hedge_win_rate   — hedge_wins / attempts (0.0 when attempts == 0)
+      * primary_win_rate — primary_wins / attempts (0.0 when attempts == 0)
+    """
+    sync = SyncTelemetry(db_path)
+    try:
+        with sync._lock:
+            with sync._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS attempts,
+                        SUM(CASE WHEN hedge_winner = 'primary' THEN 1 ELSE 0 END) AS primary_wins,
+                        SUM(CASE WHEN hedge_winner = 'hedge'   THEN 1 ELSE 0 END) AS hedge_wins,
+                        SUM(CASE WHEN hedge_winner = 'none'    THEN 1 ELSE 0 END) AS no_winner
+                    FROM telemetry
+                    WHERE hedge_winner IS NOT NULL
+                    """
+                ).fetchone()
+        attempts = int(row["attempts"] or 0)
+        primary_wins = int(row["primary_wins"] or 0)
+        hedge_wins = int(row["hedge_wins"] or 0)
+        no_winner = int(row["no_winner"] or 0)
+        return {
+            "attempts": attempts,
+            "primary_wins": primary_wins,
+            "hedge_wins": hedge_wins,
+            "no_winner": no_winner,
+            "hedge_win_rate": (hedge_wins / attempts) if attempts > 0 else 0.0,
+            "primary_win_rate": (primary_wins / attempts) if attempts > 0 else 0.0,
+        }
+    except Exception as exc:
+        log.warning(f"get_hedge_win_rate failed: {exc}")
+        return {
+            "attempts": 0,
+            "primary_wins": 0,
+            "hedge_wins": 0,
+            "no_winner": 0,
+            "hedge_win_rate": 0.0,
+            "primary_win_rate": 0.0,
+        }
 
 
 def get_telemetry_metrics(db_path: str = "telemetry.db") -> dict:

@@ -445,6 +445,52 @@ def _apply_routing_flags(request: dict, route: str, decision: object) -> dict:
     return request
 
 
+def _all_providers_unavailable() -> bool:
+    """Graceful-degradation gate (Phase 21).
+
+    Returns True when there is NO provider the router can currently execute
+    against — i.e. the breaker set reports every configured provider as OPEN
+    (or there are simply no providers registered). In that state routing has
+    nothing healthy to fall back to, so the ``llm_request`` middleware should
+    intercept and return a safe degraded response instead of forwarding the
+    request to a dead endpoint.
+
+    The check is conservative and never raises: any error (no router, no sync
+    breaker, DB unavailable) is treated as "available" so a transient check
+    failure can never *cause* a false degradation that drops a request.
+    """
+    try:
+        router = _require_router()
+    except Exception:
+        return False
+    try:
+        providers = list(router.config.providers.keys())
+    except Exception:
+        return False
+    if not providers:
+        # No providers configured at all -> nothing can serve the request.
+        return True
+    try:
+        sync_cb = router._sync_cb
+    except Exception:
+        return False
+    # If at least one provider can execute, we are NOT fully degraded.
+    try:
+        for provider in providers:
+            try:
+                allowed, _ = sync_cb.can_execute(provider)
+            except Exception:
+                # If we can't read a provider's state, assume it may be usable
+                # rather than declaring the whole system degraded.
+                return False
+            if allowed:
+                return False
+    except Exception:
+        return False
+    # Every provider reported not-allowed (OPEN / unavailable).
+    return True
+
+
 def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     """``llm_request`` middleware callback.
 
@@ -472,6 +518,27 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         ensure_live_provider()
     except Exception as exc:  # registration must never break the request path
         log.debug(f"ensure_live_provider skipped: {exc}")
+
+    # ── PHASE 21: GRACEFUL DEGRADATION INTERCEPTION ─────────────────────
+    # If the primary (live) provider's breaker is OPEN AND every alternative
+    # / local provider is ALSO OPEN (or no providers are available at all),
+    # there is nothing healthy to route to. Rather than passing the request
+    # down the chain to a dead end (which would surface as a hard API failure
+    # to the user), intercept and return a safe, static degraded response so
+    # the caller can react gracefully. NOTE: this returns a *response dict*,
+    # NOT a mutation of the outgoing LLM request — we must NOT inject any
+    # top-level keys (e.g. ``data_collection``) into the request payload, as
+    # Hermes Core spreads that dict into the OpenAI SDK and unknown keys raise
+    # TypeError. Logging as WARNING so the event is observable in telemetry.
+    try:
+        if _all_providers_unavailable():
+            log.warning(
+                "Graceful degradation engaged: all providers unavailable "
+                "(primary + fallback/local breakers OPEN or no providers)."
+            )
+            return {"error": "All providers unavailable", "status": "degraded"}
+    except Exception as exc:  # degradation check must never break the request
+        log.debug(f"graceful degradation check skipped: {exc}")
 
     # _last_decision is the id-less backward-compat mirror; declared once here
     # so assignments in any branch are consistently module-global.
@@ -1292,6 +1359,22 @@ def hedge_execution_middleware(**kwargs: Any) -> Any:
                 )
         except Exception as exc:  # abort must never break the winner path
             log.warning(f"[hedge:exec] abort_fn raised (non-fatal): {exc!r}")
+
+    # ── Phase 21: record the hedge race outcome into telemetry ──────────
+    # Track which leg won (primary vs hedge) so ``get_hedge_win_rate()`` can
+    # report hedge effectiveness. Mirrors the HedgeExecutor's own
+    # ``record_hedge`` hook, but covers the synchronous Hermes adapter race
+    # path (which uses ThreadPoolExecutor directly). Never breaks the winner
+    # path if telemetry is unavailable.
+    try:
+        _require_telemetry().record_hedge(
+            winner="primary" if primary_won else "hedge",
+            name=str(model or "hedge"),
+            delay=delay,
+            elapsed=0.0,
+        )
+    except Exception as exc:  # telemetry must never break the request path
+        log.debug(f"[hedge:exec] telemetry record_hedge failed: {exc!r}")
 
     # Surface the winner's result. If the winner future raised, propagate the
     # exception so Hermes's normal error path handles it (no silent None).
