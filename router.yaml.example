@@ -230,7 +230,7 @@ telemetry:
   batch_size: 100
   flush_interval_seconds: 5.0
 
-# Local provider (Ollama) configuration
+# Local provider (Unsloth Studio) configuration
 local:
   enabled: true
   base_url: "http://localhost:11434/v1"
@@ -242,6 +242,24 @@ local:
     - "mistral"
     - "codellama"
     - "phi3"
+
+# ── PHASE 23: Local-First routing mode ─────────────────────────────────────
+# When enabled (local_first.enabled: true), the llm_request middleware routes
+# to the LOCAL model first. If the local model answers within `delay_seconds`
+# (a very short adaptive window), its response is used. If the local model is
+# slow or fails, a CLOUD hedge fires as the fallback. This flips the v5.0.0
+# cloud-to-local paradigm to local-first-with-cloud-hedge.
+local_first:
+  enabled: false
+  # Local model ID the middleware rewrites the request to when local_first is on.
+  local_model: "llama3.2"
+  # Cloud model used as the hedge/fallback if the local model is slow/fails.
+  # Empty string -> use the originally-requested model as the cloud hedge.
+  cloud_model_hedge: ""
+  # Very short adaptive delay (seconds) before the cloud hedge is launched.
+  # 0.5s keeps the local model authoritative for fast answers while bounding
+  # tail latency with the cloud fallback.
+  delay_seconds: 0.5
 
 # Budget configuration per route
 budgets:

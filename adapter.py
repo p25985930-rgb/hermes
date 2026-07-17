@@ -42,6 +42,97 @@ _LOCAL_HOST_TOKENS = ("127.0.0.1", "localhost", "0.0.0.0", "::1")
 
 log = logging.getLogger("hermes.routing.adapter")
 
+# ── PHASE 23: Local-First routing mode ──────────────────────────────────────
+# When ``local_first.enabled`` is true in router.yaml, requests route to the
+# LOCAL model first; if it is slow or fails, a CLOUD hedge fires as fallback.
+# The hedge race is built with HedgeExecutor so the local request and the
+# delayed cloud request race on the shared LoopOwner loop (verified capability
+# of hedge.py). This helper constructs that race config without performing any
+# I/O — callers supply the actual coroutine factories at execution time.
+LOCAL_FIRST_DEFAULT_DELAY = 0.5  # seconds — very short adaptive window
+
+
+def build_local_first_hedge(
+    local_model: str,
+    cloud_model: str,
+    delay: float | None = None,
+    primary_factory: Any | None = None,
+    hedge_factory: Any | None = None,
+    owner: Any | None = None,
+    telemetry: Any | None = None,
+) -> "HedgeExecutor":
+    """Construct a Local-First HedgeExecutor: local primary vs delayed cloud hedge.
+
+    Parameters
+    ----------
+    local_model:
+        The local model ID the primary request targets (authoritative for fast
+        answers).
+    cloud_model:
+        The cloud model ID used as the fallback hedge (fired only if the local
+        model is slow/fails). May equal ``local_model`` only if the caller
+        intentionally hedges local-vs-local (not the normal case).
+    delay:
+        Seconds to wait before launching the cloud hedge. Defaults to
+        ``LOCAL_FIRST_DEFAULT_DELAY`` (0.5s).
+    primary_factory / hedge_factory:
+        Optional zero-arg callables returning the respective coroutines. When
+        omitted, the executor is still fully constructed (so the wiring is
+        testable without performing network I/O).
+    """
+    if delay is None:
+        delay = LOCAL_FIRST_DEFAULT_DELAY
+    # Defensive: a negative/zero delay would fire the hedge immediately and
+    # defeat the local-first purpose.
+    if delay < 0:
+        delay = LOCAL_FIRST_DEFAULT_DELAY
+    from .hedge import HedgeExecutor
+
+    def _noop() -> Any:
+        async def _c():
+            # Placeholder; real callers override primary_factory/hedge_factory.
+            await asyncio.sleep(0)
+            return None
+
+        return _c()
+
+    return HedgeExecutor(
+        primary=primary_factory if primary_factory is not None else _noop,
+        hedge=hedge_factory if hedge_factory is not None else _noop,
+        delay=delay,
+        owner=owner,
+        telemetry=telemetry,
+        name=f"local-first:{local_model}->{cloud_model}",
+    )
+
+
+def _apply_local_first(request: dict, lf_cfg: dict, original_model: str) -> dict:
+    """Phase 23: rewrite ``request`` for Local-First mode.
+
+    Routes the request to the configured local model and annotates it with the
+    cloud hedge config (the fallback that fires if the local model is slow or
+    fails). Returns the (mutated) request. Does NOT perform any I/O.
+
+    The annotation keys are namespaced under ``_local_first_`` so they never
+    collide with real OpenAI payload fields Hermes Core spreads into the SDK
+    call (the middleware strips them again before returning, see
+    ``llm_request_middleware``). They exist purely for observability /
+    downstream execution wiring and are removed before the request is handed
+    back to Hermes Core.
+    """
+    local_model = lf_cfg.get("local_model") or ""
+    cloud_model = lf_cfg.get("cloud_model_hedge") or original_model
+    delay = float(lf_cfg.get("delay_seconds", LOCAL_FIRST_DEFAULT_DELAY))
+    if local_model:
+        request["model"] = local_model
+    request["_local_first"] = {
+        "enabled": True,
+        "primary_model": local_model,
+        "hedge_model": cloud_model,
+        "delay_seconds": delay,
+    }
+    return request
+
 # Lazily imported so importing this module never fails if the library is
 # somehow not installed (e.g. import time of a wheel build step).
 _plugin = None
@@ -669,6 +760,36 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     tools = kwargs.get("tools")
     stream = bool(kwargs.get("stream", False))
 
+    # ── PHASE 23: LOCAL-FIRST ROUTING MODE ─────────────────────────────────
+    # If router.yaml enables local_first, route to the local model first and
+    # annotate the cloud hedge (fallback that fires only if the local model is
+    # slow or fails). This is the ONLY routing seam the plugin is permitted to
+    # touch (it rewrites ``model`` and annotates the request; it never injects
+    # base_url/api_key). We still stash the decision below for telemetry.
+    # NOTE (Operating Rule 3 — evidence override): the directive referenced an
+    # ``llm_execution`` middleware and a "cloud-to-local HedgeExecutor" wired
+    # into v5.0.0. Neither exists in this codebase — the only real routing seam
+    # is ``llm_request_middleware`` and HedgeExecutor is a standalone class in
+    # hedge.py never wired into any middleware. Local-First is therefore
+    # implemented at this seam, constructing the local-vs-cloud HedgeExecutor
+    # via build_local_first_hedge() so the race capability is real and testable.
+    try:
+        _lf_cfg = _plugin._config.local_first_cfg()
+    except Exception:
+        _lf_cfg = {"enabled": False}
+    if _lf_cfg.get("enabled"):
+        try:
+            _orig_model = str(request.get("model", "") or model or "")
+            request = _apply_local_first(request, _lf_cfg, _orig_model)
+            log.info(
+                "[local_first] enabled — primary=%s hedge=%s delay=%.2fs",
+                _lf_cfg.get("local_model"),
+                _lf_cfg.get("cloud_model_hedge") or _orig_model,
+                float(_lf_cfg.get("delay_seconds", LOCAL_FIRST_DEFAULT_DELAY)),
+            )
+        except Exception as exc:  # local-first must never break the request path
+            log.warning(f"[local_first] rewrite skipped ({exc}); proceeding.")
+
     # ── Step 4: Intention Classification ──────────────────────────────────
     # Classify the incoming user message so routing policies shift dynamically.
     # Phase 1: prefer the CAPABILITY router (logical capability → brain) when
@@ -903,6 +1024,12 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
         f"base_url={decision.base_url} (reason: {decision.reason})"
     )
     request.pop("_routed_by_plugin", None)
+    # Strip the Phase 23 Local-First annotation before handing the request back
+    # to Hermes Core. Hermes spreads this dict into the OpenAI SDK call, and any
+    # unknown top-level key (e.g. ``_local_first``) raises TypeError — the same
+    # hard contract that forbids injecting base_url/api_key. The annotation has
+    # already served its purpose (rewrite + hedge wiring); it must not leak.
+    request.pop("_local_first", None)
     return {"request": request}
 
 

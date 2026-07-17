@@ -266,6 +266,27 @@ class RouteConfig:
             models=loc.get("models", ["llama3.2", "llama3.1", "mistral", "codellama"]),
         )
 
+    # ── PHASE 23: Local-First routing mode ──────────────────────────────────
+    def local_first_cfg(self) -> dict:
+        """Return the ``local_first`` config block (Phase 23, v5.1.0).
+
+        Keys:
+          enabled          -> bool  (master switch; default False)
+          local_model      -> str   (local model ID to route to first)
+          cloud_model_hedge-> str   (cloud model used as the fallback hedge;
+                                     empty string = use the originally-requested
+                                     model)
+          delay_seconds    -> float (short adaptive window before the cloud
+                                     hedge launches; default 0.5)
+        """
+        lf = self._c().get("local_first", {}) or {}
+        return {
+            "enabled": bool(lf.get("enabled", False)),
+            "local_model": str(lf.get("local_model", "")),
+            "cloud_model_hedge": str(lf.get("cloud_model_hedge", "")),
+            "delay_seconds": float(lf.get("delay_seconds", 0.5)),
+        }
+
     def policy_cfg(self) -> dict[str, Policy]:
         policies = self._c().get("policies", {})
         return {k: Policy(v) for k, v in policies.items()}
