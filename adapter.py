@@ -30,6 +30,7 @@ import os
 import time
 from typing import Any
 
+from .cache import get_cache, hash_request
 from .hedge import ADAPTIVE_DELAY_FAST, ADAPTIVE_DELAY_REASONING, HedgeExecutor
 from .router import Router
 from .telemetry import SyncTelemetry, get_telemetry_metrics
@@ -551,6 +552,26 @@ def llm_request_middleware(**kwargs: Any) -> dict[str, Any] | None:
     request_raw = kwargs.get("request")
     if not isinstance(request_raw, dict):
         return {"request": request_raw} if request_raw is None else {"request": request_raw}
+
+    # ── PHASE 22: RESPONSE CACHE READ PATH (zero-latency short-circuit) ────
+    # Before any routing, provider lookup, or LLM call, consult the response
+    # cache. On a hit we return the cached assistant response immediately and
+    # never touch the router / provider / network — achieving zero-latency
+    # answers for identical repeated prompts. Best-effort: any cache failure
+    # degrades silently to a normal cache miss (the request proceeds as usual).
+    # The write path (persisting a fresh response) is wired in a later phase.
+    try:
+        _cache = get_cache()
+        _cache_key = hash_request(request_raw)
+        _cached = _cache.get(_cache_key)
+        if _cached is not None:
+            log.info("Cache hit, returning cached response")
+            # Short-circuit with the completed response. Hermes's llm_request
+            # middleware contract honours a "response" key to skip the live
+            # provider call (mirrors the graceful-degradation response shape).
+            return {"response": _cached}
+    except Exception as exc:  # cache must NEVER break the request path
+        log.debug(f"[cache] lookup skipped ({exc}); proceeding with routing.")
 
     # PHASE 5: mark the request boundary for latency telemetry. The feedback
     # hooks measure elapsed time from here to the outcome hook.
