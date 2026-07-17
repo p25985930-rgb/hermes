@@ -414,21 +414,11 @@ def _apply_routing_flags(request: dict, route: str, decision: object) -> dict:
 
     is_or = _is_openrouter_target(model, base_url, mo)
 
-    # ── Privacy enforcement (data_collection: deny) ─────────────────────────
-    # Injected into the outgoing request payload — the only channel this plugin
-    # controls. Hermes Core (or a downstream OpenRouter shim) can read it.
-    data_collection = "deny"
-    try:
-        data_collection = cfg.provider_policy.data_collection or "deny"
-    except Exception:
-        pass
-    if is_or and data_collection:
-        request["data_collection"] = data_collection
-        provider_block = request.get("provider")
-        if not isinstance(provider_block, dict):
-            provider_block = {}
-            request["provider"] = provider_block
-        provider_block["data_collection"] = data_collection
+    # HOTFIX v4.2.1 — removed the data_collection privacy-injection block.
+    # Injecting `data_collection` into the request dict caused
+    #   TypeError: Completions.create() got an unexpected keyword argument 'data_collection'
+    # because Hermes Core spreads that dict into the OpenAI SDK call.
+    # The :nitro / :floor optimization suffixes below are unaffected and remain.
 
     # ── Optimization suffixes (nitro / floor) ───────────────────────────────
     if not mo.get("enabled", True):
